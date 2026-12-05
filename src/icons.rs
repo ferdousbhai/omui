@@ -64,6 +64,7 @@ pub mod name {
     pub const NEW_FOLDER: &str = "om-folder-plus-symbolic";
     pub const OFFLINE: &str = "om-cloud-off-symbolic";
     pub const OK: &str = "om-circle-check-symbolic";
+    pub const PAUSE: &str = "om-pause-symbolic";
     pub const PHONE: &str = "om-smartphone-symbolic";
     pub const PLAY: &str = "om-play-symbolic";
     pub const QUESTION: &str = "om-circle-question-mark-symbolic";
@@ -142,6 +143,7 @@ pub mod name {
         NEW_FOLDER,
         OFFLINE,
         OK,
+        PAUSE,
         PHONE,
         PLAY,
         QUESTION,

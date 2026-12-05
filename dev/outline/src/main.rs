@@ -68,6 +68,7 @@ const ICONS: &[(&str, Draw)] = &[
     ("monitor", Draw::Outline),
     ("panel-left", Draw::Outline),
     ("paperclip", Draw::Outline),
+    ("pause", Draw::Outline),
     ("pencil", Draw::Outline),
     ("play", Draw::Outline),
     ("plus", Draw::Outline),
