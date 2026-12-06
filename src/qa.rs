@@ -1323,6 +1323,21 @@ pub(crate) fn keyboard_key(keys: &str) -> Result<(gdk::Key, gdk::ModifierType), 
 const KEY_PRESS: i32 = 7;
 const KEY_RELEASE: i32 = 8;
 const ROUNDTRIP_NOTIFY: i32 = 14;
+const OP_GRAB_POINTER: u8 = 0;
+const OP_UNGRAB_POINTER: u8 = 1;
+const OP_NEW_SURFACE: u8 = 2;
+const OP_SHOW_SURFACE: u8 = 3;
+const OP_HIDE_SURFACE: u8 = 4;
+const OP_RAISE_SURFACE: u8 = 5;
+const OP_LOWER_SURFACE: u8 = 6;
+const OP_DESTROY_SURFACE: u8 = 7;
+const OP_MOVE_RESIZE: u8 = 8;
+const OP_SET_TRANSIENT_FOR: u8 = 9;
+const OP_DISCONNECTED: u8 = 10;
+const OP_SET_SHOW_KEYBOARD: u8 = 12;
+const OP_UPLOAD_TEXTURE: u8 = 13;
+const OP_RELEASE_TEXTURE: u8 = 14;
+const OP_SET_NODES: u8 = 15;
 const OP_ROUNDTRIP: u8 = 16;
 
 /// The modifiers a key may be pressed with, and the key that holds each.
@@ -1368,8 +1383,7 @@ fn connect(address: &str) -> Result<Input, String> {
 }
 
 /// Reads what the display sends its page: the drawing, dropped, and after each frame a roundtrip, which the page
-/// answers. Unanswered, the app would draw no further frame. A roundtrip is the last command of its message (the
-/// display sends it at once): its op, then the serial, the surface and the tag, little-endian.
+/// answers. Unanswered, the app would draw no further frame.
 fn answer_frames(mut socket: TcpStream, input: &Mutex<TcpStream>) -> std::io::Result<()> {
     loop {
         let mut head = [0; 2];
@@ -1389,19 +1403,65 @@ fn answer_frames(mut socket: TcpStream, input: &Mutex<TcpStream>) -> std::io::Re
         };
         let mut message = vec![0; length as usize];
         socket.read_exact(&mut message)?;
-        let Some(roundtrip) = message.len().checked_sub(11).map(|at| &message[at..]) else {
-            continue;
-        };
-        if roundtrip[0] == OP_ROUNDTRIP {
-            let word = |at: usize| u32::from_le_bytes(roundtrip[at..at + 4].try_into().expect("four bytes"));
-            let surface = u16::from_le_bytes([roundtrip[5], roundtrip[6]]);
+        for (serial, surface, tag) in roundtrips(&message) {
             let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
             send(
                 &mut input,
-                &[ROUNDTRIP_NOTIFY, word(1) as i32, 0, surface.into(), word(7) as i32],
+                &[ROUNDTRIP_NOTIFY, serial as i32, 0, surface.into(), tag as i32],
             )?;
         }
     }
+}
+
+/// The roundtrips in one message of the display's, each its serial, surface and tag: the message's commands read from
+/// its start, each by its size as GTK 4.24's `broadway-output.c` writes it (an op, a serial, then the op's own,
+/// little-endian). Only a whole command is read as a roundtrip, never bytes that happen to look like one at the end
+/// of a message: a hide, a destroy and a texture's release of surface 16 end in such bytes, and answering them thanked
+/// another surface for a frame it had not drawn, which GDK logs as a critical. At an op whose size is not known, or a
+/// command cut short, the rest of the message is left unread, so that no surface is answered that the message did
+/// not name.
+fn roundtrips(message: &[u8]) -> Vec<(u32, u16, u32)> {
+    let u16_at = |at: usize| message.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |at: usize| {
+        message
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")))
+    };
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < message.len() {
+        let Some(serial) = u32_at(at + 1) else { break };
+        let body = at + 5;
+        // The size of what follows the op and its serial; None for an op this does not know.
+        let size = match message[at] {
+            OP_UNGRAB_POINTER | OP_DISCONNECTED => Some(0),
+            OP_GRAB_POINTER => Some(3),
+            OP_SHOW_SURFACE | OP_HIDE_SURFACE | OP_RAISE_SURFACE | OP_LOWER_SURFACE | OP_DESTROY_SURFACE
+            | OP_SET_SHOW_KEYBOARD => Some(2),
+            OP_NEW_SURFACE => Some(10),
+            // The surface, then flags: a position, a size, or both, each two numbers of two bytes.
+            OP_MOVE_RESIZE => message
+                .get(body + 2)
+                .map(|flags| 3 + if flags & 1 != 0 { 4 } else { 0 } + if flags & 2 != 0 { 4 } else { 0 }),
+            OP_SET_TRANSIENT_FOR | OP_RELEASE_TEXTURE => Some(4),
+            // The texture's ID and length, then its bytes.
+            OP_UPLOAD_TEXTURE => u32_at(body + 4).map(|len| 8 + len as usize),
+            // The surface, then a count of four-byte words of node operations.
+            OP_SET_NODES => u32_at(body + 2).map(|words| 6 + 4 * words as usize),
+            OP_ROUNDTRIP => Some(6),
+            _ => None,
+        };
+        let Some(end) = size.map(|size| body + size).filter(|end| *end <= message.len()) else {
+            break;
+        };
+        if message[at] == OP_ROUNDTRIP
+            && let (Some(surface), Some(tag)) = (u16_at(body), u32_at(body + 2))
+        {
+            found.push((serial, surface, tag));
+        }
+        at = end;
+    }
+    found
 }
 
 /// One input event as broadway's page sends it: a masked binary WebSocket frame of big-endian 32-bit words, the
@@ -1418,6 +1478,38 @@ fn send(socket: &mut TcpStream, words: &[i32]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_whole_roundtrips_are_answered() {
+        // As the display sent it when a window of surface 16 closed: hidden, destroyed, a texture released. Its last
+        // eleven bytes begin with 16, the roundtrip's op, and read as one they name surface 1 (the release's serial).
+        let closed = [
+            4, 16, 15, 1, 0, 16, 0, // hide 16
+            7, 17, 15, 1, 0, 16, 0, // destroy 16
+            14, 18, 15, 1, 0, 116, 1, 0, 0, // release texture 372
+        ];
+        assert_eq!(roundtrips(&closed), []);
+
+        // A frame: its nodes (two words of them) and the roundtrip after them, for surface 2 with tag 45.
+        let frame = [
+            15, 29, 0, 0, 0, 2, 0, 2, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, // nodes of surface 2
+            16, 30, 0, 0, 0, 2, 0, 45, 0, 0, 0, // roundtrip
+        ];
+        assert_eq!(roundtrips(&frame), [(30, 2, 45)]);
+        assert_eq!(roundtrips(&[&closed[..], &frame[..]].concat()), [(30, 2, 45)]);
+
+        // A texture's bytes are skipped whatever they hold, and a move that gives only a size is its own length.
+        let texture = [
+            13, 1, 0, 0, 0, 9, 0, 0, 0, 11, 0, 0, 0, 16, 2, 0, 0, 0, 1, 0, 7, 0, 0, 0,
+        ];
+        assert_eq!(roundtrips(&[&texture[..], &frame[19..]].concat()), [(30, 2, 45)]);
+        let resized = [8, 3, 0, 0, 0, 2, 0, 2, 0, 3, 0, 2];
+        assert_eq!(roundtrips(&[&resized[..], &frame[19..]].concat()), [(30, 2, 45)]);
+
+        // An op of unknown size, or a command cut short, ends the reading: nothing after it is answered.
+        assert_eq!(roundtrips(&[&[11, 0, 0, 0, 0][..], &frame[19..]].concat()), []);
+        assert_eq!(roundtrips(&frame[19..29]), []);
+    }
 
     #[test]
     fn mnemonics_are_read_as_shown() {
