@@ -671,6 +671,30 @@ opens anywhere, lets the app's stdout and stderr through, prints each command wi
 app's status. Lines starting with `#` are
 comments. `dev/qa/critical.jsonl` must fail: it has the gallery make GTK log a critical.
 
+An app's own runner calls this `dev/qa.sh`, the one beside the omui its `Cargo.lock` pins, rather than keeping a copy,
+and adds only what is the app's: its stand-ins, what it is started with, what it must find as it starts and what it
+must have left once it ends.
+
+```sh
+omui=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "omui") | .manifest_path')
+root=$(mktemp -d)
+mkdir -p "$root/config/gtk-4.0"
+printf '[Settings]\ngtk-enable-animations=false\n' > "$root/config/gtk-4.0/settings.ini"
+NOTES_SERVER=http://127.0.0.1:8123 OMUI_QA_ROOT=$root \
+  "${omui%/*}/dev/qa.sh" target/debug/notes dev/qa/open.jsonl open 42
+test -s "$root/state/notes/open.json"
+rm -rf -- "$root"
+```
+
+The arguments after the script are the app's. The app runs in the directory `dev/qa.sh` is run from, where a
+`shot`'s path is written, and with the caller's environment but for what the run sets or clears itself (the display,
+the session bus, the home and XDG directories, QA's own variables), so a stand-in reaches it that way: a fake server's
+address, a `PATH` with fakes first. `OMUI_QA_ROOT` names a root of the caller's in place of a scratch one: `home`,
+`config`, `state`, `data`, `cache` and `runtime` under it are the app's home and XDG directories, made if missing, so
+what the caller put there is what the app finds as it starts; the root is left as the run left it, for the caller to
+check and remove. `answers` and `broadwayd.log` in it are the run's own. The display's input port is one nothing else
+on the computer listens on.
+
 A widget is named by its accessible `role` (GTK's nick: `button`, `toggle-button`, `checkbox`, `switch`, `text-box`,
 `search-box`, `list-item`, `dialog`, `alert`, `separator`, …) and `name`, and optionally `in` an ancestor named the
 same way: `{"role": "dialog", "name": "Rename the folder"}`. Its name is the text of the labels it is labelled by

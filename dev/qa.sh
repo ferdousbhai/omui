@@ -5,16 +5,27 @@ set -Eeuo pipefail
 # HOME and XDG directories and no session bus: no window opens anywhere visible, and nothing of the desktop this is
 # run from is read. The app's own stdout and stderr pass through; its answers come on descriptor 3 (OMUI_QA_FD).
 # Prints each command of the script with its answer, and exits with the app's status: non-zero when a command
-# failed or GLib logged a warning or a critical. The protocol is in README.md.
+# failed or GLib logged a warning or a critical. The protocol is in README.md, and so is how an app's own runner
+# calls this one.
 #
-#   dev/qa.sh <app-binary> <script.jsonl>
-#   OMUI_QA_TIMEOUT=120                    seconds before the whole run is stopped
-(( $# == 2 )) || { echo "usage: dev/qa.sh <app-binary> <script.jsonl>" >&2; exit 2; }
+#   dev/qa.sh <app-binary> <script.jsonl> [argument...]   the arguments after the script are the app's
+#   OMUI_QA_TIMEOUT=120       seconds before the whole run is stopped
+#   OMUI_QA_ROOT=<directory>  the private root, the caller's: seeded by it with what the app is to find in its home and
+#                             XDG directories, and left as the run left it, for the caller to read and remove
+(( $# >= 2 )) || { echo "usage: dev/qa.sh <app-binary> <script.jsonl> [argument...]" >&2; exit 2; }
 app=$(realpath -- "$1")
 script=$(realpath -- "$2")
+shift 2
 command -v gtk4-broadwayd >/dev/null || { echo "qa: gtk4-broadwayd is required" >&2; exit 1; }
 
-root=$(mktemp -d /tmp/omui-qa.XXXXXX)
+ours=""
+if [[ -n ${OMUI_QA_ROOT:-} ]]; then
+  mkdir -p -- "$OMUI_QA_ROOT"
+  root=$(realpath -- "$OMUI_QA_ROOT")
+else
+  root=$(mktemp -d /tmp/omui-qa.XXXXXX)
+  ours=$root
+fi
 broadway_pid=""
 app_pid=""
 cleanup() {
@@ -24,7 +35,7 @@ cleanup() {
   [[ -z $app_pid ]] || wait "$app_pid" 2>/dev/null || true
   [[ -z $broadway_pid ]] || kill -TERM "$broadway_pid" 2>/dev/null || true
   [[ -z $broadway_pid ]] || wait "$broadway_pid" 2>/dev/null || true
-  rm -rf -- "$root"
+  [[ -z $ours ]] || rm -rf -- "$ours"
   exit "$status"
 }
 trap cleanup EXIT
@@ -38,6 +49,13 @@ chmod 700 "$root/runtime"
 # key presses (`key`, `type`) as broadway's web page would.
 display=$(( 100 + $$ % 800 ))
 port=$(( 8080 + display ))
+# Past a port something else on this computer listens on: broadwayd would start without it, and no key would arrive.
+while (exec 3<> "/dev/tcp/127.0.0.1/$port") 2>/dev/null; do
+  display=$(( 100 + (display - 99) % 800 ))
+  port=$(( 8080 + display ))
+done
+# A root the caller hands in again may hold the socket of an earlier run's display of the same number.
+rm -f -- "$root/runtime/broadway$((display + 1)).socket"
 XDG_RUNTIME_DIR=$root/runtime gtk4-broadwayd --address 127.0.0.1 --port "$port" ":$display" \
   >"$root/broadwayd.log" 2>&1 &
 broadway_pid=$!
@@ -56,7 +74,7 @@ env -u WAYLAND_DISPLAY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u GTK_THEME -u HY
   XDG_CACHE_HOME="$root/cache" XDG_RUNTIME_DIR="$root/runtime" \
   GDK_BACKEND=broadway BROADWAY_DISPLAY=":$display" OMUI_QA=1 OMUI_QA_INPUT="127.0.0.1:$port" OMUI_QA_FD=3 \
   OMUI_QA_SCRIPT="$script" \
-  timeout "${OMUI_QA_TIMEOUT:-120}" "$app" <"$script" 3>"$root/answers" &
+  timeout "${OMUI_QA_TIMEOUT:-120}" "$app" "$@" <"$script" 3>"$root/answers" &
 app_pid=$!
 wait "$app_pid" || status=$?
 app_pid=""
