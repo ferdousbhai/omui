@@ -13,7 +13,7 @@ live, and it reads right to left in the languages that do.
 
 ```toml
 [dependencies]
-omui = { git = "https://github.com/ferdousbhai/omui", rev = "<40-hex>" } # v0.7.0
+omui = { git = "https://github.com/ferdousbhai/omui", rev = "<40-hex>" } # v0.7.1
 ```
 
 Building needs `glib-compile-resources` (on Arch it is part of `glib2`). Running needs GTK 4.16 or later, for the
