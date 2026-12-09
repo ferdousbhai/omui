@@ -4,12 +4,12 @@
 
 use std::sync::Once;
 
-use gtk::{gio, glib, prelude::*};
+use gtk::{gio, prelude::*};
 
 /// Where the gresource holds the icons, in the layout an icon theme expects.
 pub(crate) const RESOURCE_PATH: &str = "/io/github/ferdousbhai/omui/icons";
 
-/// Icon names, for [`icon`], [`icon_button`], [`data_uri`] and `gtk::Image::from_icon_name`.
+/// Icon names, for [`icon`], [`icon_button`] and `gtk::Image::from_icon_name`.
 pub mod name {
     pub const ADD: &str = "om-plus-symbolic";
     pub const ATTACH: &str = "om-paperclip-symbolic";
@@ -206,36 +206,22 @@ pub fn icon_menu_button(name: &str, tooltip: &str, menu: &impl IsA<gio::MenuMode
     button
 }
 
-/// A bundled icon as a `data:` URI drawn in the colour `hex`, for a WebKit page whose policy allows `img-src data:`.
-///
-/// # Panics
-/// When `name` is not a bundled icon.
-pub fn data_uri(name: &str, hex: &str) -> String {
-    register();
-    let path = format!("{RESOURCE_PATH}/scalable/actions/{name}.svg");
-    let bytes = gio::resources_lookup_data(&path, gio::ResourceLookupFlags::NONE)
-        .unwrap_or_else(|_| panic!("omui bundles no icon named {name}"));
-    let svg = String::from_utf8_lossy(&bytes).replace(SYMBOLIC_FILL, hex);
-    format!("data:image/svg+xml;base64,{}", glib::base64_encode(svg.as_bytes()))
-}
-
-/// The foreground colour the bundled files are written in, which GTK replaces when it recolours a symbolic icon.
-const SYMBOLIC_FILL: &str = "#2e3436";
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The foreground colour the bundled files are written in, which GTK replaces when it recolours a symbolic icon.
+    const SYMBOLIC_FILL: &str = "#2e3436";
+
     #[test]
     fn every_named_icon_is_bundled_and_recolours() {
+        register();
         for icon in name::ALL {
-            let uri = data_uri(icon, "#abcdef");
-            let svg = glib::base64_decode(uri.strip_prefix("data:image/svg+xml;base64,").unwrap());
-            let svg = String::from_utf8(svg).unwrap();
-            assert!(
-                svg.contains("fill=\"#abcdef\"") && !svg.contains(SYMBOLIC_FILL),
-                "{icon}"
-            );
+            let path = format!("{RESOURCE_PATH}/scalable/actions/{icon}.svg");
+            let bytes = gio::resources_lookup_data(&path, gio::ResourceLookupFlags::NONE)
+                .unwrap_or_else(|_| panic!("omui bundles no icon named {icon}"));
+            let svg = std::str::from_utf8(&bytes).unwrap();
+            assert!(svg.contains(&format!("fill=\"{SYMBOLIC_FILL}\"")), "{icon}");
             assert!(
                 !svg.contains("stroke="),
                 "{icon} must be filled outlines: GTK recolours only fills"

@@ -28,7 +28,7 @@ use gtk::{gdk, gio, glib, prelude::*};
 
 pub use dialog::{Appearance, Dialog, WeakDialog, about, confirm, confirmf, dialog_open};
 pub use i18n::{Translator, tr, trf, trn, trnf};
-pub use icons::{data_uri, icon, icon_button, icon_menu_button};
+pub use icons::{icon, icon_button, icon_menu_button};
 pub use keys::{Keys, ShortcutOverlay, ShortcutSection, on_key, quit_keys, text_has_focus};
 pub use layout::{Nav, Split, WeakNav, WeakSplit, clamp, on_narrow, page, tabs};
 pub use picker::{
@@ -176,15 +176,6 @@ const NAMED: &str = "omui-name-window";
 pub(crate) fn is_named(window: &impl IsA<gtk::Window>) -> bool {
     // SAFETY: as in `name_window`.
     unsafe { window.as_ref().data::<()>(NAMED) }.is_some()
-}
-
-/// `main` of a binary that is both a window and a command line: with no arguments it runs the application `app`
-/// builds, and with any it runs `cli`, whose result is the exit status.
-pub fn main(cli: fn() -> u8, app: impl FnOnce() -> gtk::Application) -> ! {
-    if std::env::args_os().len() > 1 {
-        std::process::exit(cli().into());
-    }
-    std::process::exit(app().run().get().into());
 }
 
 /// Runs `work` on a worker thread and hands its result to `done` on the main loop. Network, file and database calls
