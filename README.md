@@ -13,7 +13,7 @@ live, and it reads right to left in the languages that do.
 
 ```toml
 [dependencies]
-omui = { git = "https://github.com/ferdousbhai/omui", rev = "<40-hex>" } # v0.5.2
+omui = { git = "https://github.com/ferdousbhai/omui", rev = "<40-hex>" } # v0.6.3
 ```
 
 Building needs `glib-compile-resources` (on Arch it is part of `glib2`). Running needs GTK 4.16 or later, for the
@@ -82,7 +82,7 @@ A packaged app carries the Strata and Lucide notices with it, since its binary h
 the Lucide icons: ship [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)'s two entries and the texts under
 `data/licenses/` among the app's own notices.
 
-## What is in 0.5
+## What is in it
 
 | | |
 |---|---|
