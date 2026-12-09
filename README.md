@@ -671,6 +671,13 @@ opens anywhere, lets the app's stdout and stderr through, prints each command wi
 app's status. Lines starting with `#` are
 comments. `dev/qa/critical.jsonl` must fail: it has the gallery make GTK log a critical.
 
+With `OMUI_QA_BACKTRACE=1` the app runs under gdb, which must be installed. When the app crashes, the run prints the
+backtrace of every thread and exits as the crash would have: 128 and the signal, so 139 for a segmentation fault and
+134 for an abort. Any other signal reaches the app as it would without gdb, and the app's own exit status is the
+run's. This is for CI, where a crash may come once in many runs and leave nothing else behind. gdb asks no debuginfod
+server, so a library's frames are named only by its exported symbols. `dev/qa/crash.jsonl` must fail with 134 and a
+backtrace: it has the gallery abort.
+
 An app's own runner calls this `dev/qa.sh`, the one beside the omui its `Cargo.lock` pins, rather than keeping a copy,
 and adds only what is the app's: its stand-ins, what it is started with, what it must find as it starts and what it
 must have left once it ends.
@@ -692,7 +699,7 @@ the session bus, the home and XDG directories, QA's own variables), so a stand-i
 address, a `PATH` with fakes first. `OMUI_QA_ROOT` names a root of the caller's in place of a scratch one: `home`,
 `config`, `state`, `data`, `cache` and `runtime` under it are the app's home and XDG directories, made if missing, so
 what the caller put there is what the app finds as it starts; the root is left as the run left it, for the caller to
-check and remove. `answers` and `broadwayd.log` in it are the run's own. The display's input port is one nothing else
+check and remove. `answers`, `broadwayd.log` and `backtrace.gdb` in it are the run's own. The display's input port is one nothing else
 on the computer listens on.
 
 A widget is named by its accessible `role` (GTK's nick: `button`, `toggle-button`, `checkbox`, `switch`, `text-box`,

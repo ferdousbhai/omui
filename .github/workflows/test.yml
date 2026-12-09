@@ -24,10 +24,11 @@ jobs:
     steps:
       - name: Install what omui builds and tests with
         # glib2 has glib-compile-resources, which the build needs; gtk4 has the broadway display the GTK tests run
-        # on; the font is the interface's own, and the container has none at all until one is installed.
+        # on; the font is the interface's own, and the container has none at all until one is installed; gdb prints
+        # a crashed app's backtrace (OMUI_QA_BACKTRACE).
         run: >
           pacman -Syu --noconfirm --needed git base-devel rust gtk4 glib2 glib2-devel dbus
-          ttf-jetbrains-mono
+          ttf-jetbrains-mono gdb
 
       - uses: actions/checkout@v7
 
@@ -80,5 +81,19 @@ jobs:
           su tester -c 'LANG=en_US.UTF-8 dev/qa.sh target/debug/examples/gallery dev/qa/close.jsonl'
           if su tester -c 'LANG=en_US.UTF-8 dev/qa.sh target/debug/examples/gallery dev/qa/critical.jsonl'; then
             echo "a GLib critical did not fail the run" >&2
+            exit 1
+          fi
+
+      - name: Print a crashed app's backtrace
+        # Under gdb (OMUI_QA_BACKTRACE=1) the gallery aborts: the run exits as the abort would have, 134, and prints
+        # where it was, the gallery's own frames among the backtrace's (named by its symbols: this build keeps no
+        # debug information).
+        run: |
+          status=0
+          su tester -c 'LANG=en_US.UTF-8 OMUI_QA_BACKTRACE=1 dev/qa.sh target/debug/examples/gallery dev/qa/crash.jsonl' \
+            > crash.log 2>&1 || status=$?
+          cat crash.log
+          if [[ $status != 134 ]] || ! grep -q ' in gallery::' crash.log; then
+            echo "a crash under OMUI_QA_BACKTRACE=1 did not end the run with its backtrace (status $status)" >&2
             exit 1
           fi

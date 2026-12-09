@@ -11,7 +11,7 @@
 //!                                             and the window's width once it is laid out (dev/keys.sh reads them)
 //!
 //! Built with feature `qa` it runs dev/qa.sh's scripts (dev/qa/*.jsonl), and has `win.qa-critical`, which makes GTK
-//! log a critical.
+//! log a critical, and `win.qa-crash`, which aborts the app.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -357,6 +357,10 @@ fn shortcuts(app: &gtk::Application, window: &gtk::ApplicationWindow, content: &
         let critical = gio::SimpleAction::new("qa-critical", None);
         critical.connect_activate(|_, _| gtk::Box::default().remove(&gtk::Label::new(None)));
         window.add_action(&critical);
+        // For the proof that dev/qa.sh prints a crashed app's backtrace (OMUI_QA_BACKTRACE).
+        let crash = gio::SimpleAction::new("qa-crash", None);
+        crash.connect_activate(|_, _| std::process::abort());
+        window.add_action(&crash);
     }
 }
 

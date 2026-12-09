@@ -12,11 +12,15 @@ set -Eeuo pipefail
 #   OMUI_QA_TIMEOUT=120       seconds before the whole run is stopped
 #   OMUI_QA_ROOT=<directory>  the private root, the caller's: seeded by it with what the app is to find in its home and
 #                             XDG directories, and left as the run left it, for the caller to read and remove
+#   OMUI_QA_BACKTRACE=1       the app runs under gdb, which prints the backtrace of every thread of an app that crashes
+#                             (a crash a run on CI met, and no other run, is told by its backtrace alone)
 (( $# >= 2 )) || { echo "usage: dev/qa.sh <app-binary> <script.jsonl> [argument...]" >&2; exit 2; }
 app=$(realpath -- "$1")
 script=$(realpath -- "$2")
 shift 2
 command -v gtk4-broadwayd >/dev/null || { echo "qa: gtk4-broadwayd is required" >&2; exit 1; }
+backtrace=${OMUI_QA_BACKTRACE:-}
+[[ $backtrace != 1 ]] || command -v gdb >/dev/null || { echo "qa: OMUI_QA_BACKTRACE=1 needs gdb" >&2; exit 1; }
 
 ours=""
 if [[ -n ${OMUI_QA_ROOT:-} ]]; then
@@ -65,16 +69,48 @@ for _ in {1..50}; do
   sleep 0.1
 done
 
+# Under gdb, a crash stops the app where it happened: the backtrace of every thread is printed, and the run exits
+# with the status the crash would have given it, 128 and the signal. Every other signal goes to the app as it would,
+# unremarked, and so does its exit. gdb asks no debuginfod server (DEBUGINFOD_URLS unset below): every library's
+# symbols would be fetched at each start; the app's own are in its build, and a library's exported ones are enough
+# to see where in it the crash was.
+under=()
+if [[ $backtrace == 1 ]]; then
+  cat > "$root/backtrace.gdb" <<'GDB'
+set pagination off
+set confirm off
+set startup-with-shell off
+set disable-randomization off
+set print thread-events off
+set print inferior-events off
+handle all nostop noprint pass
+handle SIGSEGV SIGBUS SIGILL SIGFPE SIGABRT SIGSYS stop print nopass
+run
+if $_isvoid($_exitcode) == 0
+  quit $_exitcode
+end
+if $_isvoid($_exitsignal) == 0
+  quit 128 + $_exitsignal
+end
+set $signal = $_siginfo.si_signo
+printf "qa: the app crashed with signal %d; the backtrace of every thread:\n", $signal
+thread apply all bt
+kill
+quit 128 + $signal
+GDB
+  under=(gdb -q -nx -batch -x "$root/backtrace.gdb" --args)
+fi
+
 # OMUI_QA_SCRIPT names the script, so that the paths it gives (a catalog, a picker's files) are read beside it.
 # In the background, waited for: bash runs a trap only once the foreground command ends, and `timeout` puts the app in
 # a process group of its own, which Ctrl-C does not reach. Killing `timeout` stops the app with it.
 status=0
-env -u WAYLAND_DISPLAY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u GTK_THEME -u HYPRLAND_INSTANCE_SIGNATURE \
+env -u WAYLAND_DISPLAY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u GTK_THEME -u HYPRLAND_INSTANCE_SIGNATURE -u DEBUGINFOD_URLS \
   HOME="$root/home" XDG_CONFIG_HOME="$root/config" XDG_STATE_HOME="$root/state" XDG_DATA_HOME="$root/data" \
   XDG_CACHE_HOME="$root/cache" XDG_RUNTIME_DIR="$root/runtime" \
   GDK_BACKEND=broadway BROADWAY_DISPLAY=":$display" OMUI_QA=1 OMUI_QA_INPUT="127.0.0.1:$port" OMUI_QA_FD=3 \
   OMUI_QA_SCRIPT="$script" \
-  timeout "${OMUI_QA_TIMEOUT:-120}" "$app" "$@" <"$script" 3>"$root/answers" &
+  timeout "${OMUI_QA_TIMEOUT:-120}" "${under[@]}" "$app" "$@" <"$script" 3>"$root/answers" &
 app_pid=$!
 wait "$app_pid" || status=$?
 app_pid=""

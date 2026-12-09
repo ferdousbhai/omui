@@ -1,0 +1,5 @@
+# Must fail: the gallery aborts (dev/qa.sh target/debug/examples/gallery dev/qa/crash.jsonl exits 134). With
+# OMUI_QA_BACKTRACE=1 the run prints the backtrace of every thread of it first, the action's among them.
+{"do":"state"}
+{"do":"action","name":"win.qa-crash"}
+{"do":"quit"}
