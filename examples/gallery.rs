@@ -9,7 +9,6 @@
 //!   OMUI_GALLERY_TRACE=1                      print each focus change, dialog answer, shortcut, toast dismissed,
 //!                                             change of a split, a stack of pages or an expander, a divider moved,
 //!                                             and the window's width once it is laid out (dev/keys.sh reads them)
-//!   OMUI_SHOT=<file.png>                      with feature `dev`: write the window through `omui::dev::shot`
 //!
 //! Built with feature `qa` it runs dev/qa.sh's scripts (dev/qa/*.jsonl), and has `win.qa-critical`, which makes GTK
 //! log a critical.
@@ -243,16 +242,6 @@ fn open(app: &gtk::Application) {
         glib::timeout_add_local_once(std::time::Duration::from_millis(400), {
             let open = open.clone();
             move || open()
-        });
-    }
-
-    #[cfg(feature = "dev")]
-    if let Some(path) = std::env::var_os("OMUI_SHOT") {
-        glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
-            match omui::dev::shot(&window, std::path::Path::new(&path)) {
-                Ok(()) => println!("gallery: wrote {}", path.display()),
-                Err(e) => eprintln!("gallery: {e}"),
-            }
         });
     }
 }
