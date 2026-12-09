@@ -29,7 +29,7 @@ jobs:
           pacman -Syu --noconfirm --needed git base-devel rust gtk4 glib2 glib2-devel dbus
           ttf-jetbrains-mono
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Name what the dependencies were built with
         id: built-with
@@ -39,7 +39,7 @@ jobs:
         # Half of a run was building gtk4 and what it stands on, twice: once for clippy and once for the tests. They
         # are kept until the lock file, the compiler or Arch's GTK changes; omui itself is built anew each time, its
         # sources being newer than what was kept.
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: target
           key: target-${{ steps.built-with.outputs.versions }}-${{ hashFiles('Cargo.lock') }}
