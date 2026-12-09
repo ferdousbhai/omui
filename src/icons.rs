@@ -12,6 +12,7 @@ pub(crate) const RESOURCE_PATH: &str = "/io/github/ferdousbhai/omui/icons";
 /// Icon names, for [`icon`], [`icon_button`] and `gtk::Image::from_icon_name`.
 pub mod name {
     pub const ADD: &str = "om-plus-symbolic";
+    pub const ARCHIVE: &str = "om-archive-symbolic";
     pub const ATTACH: &str = "om-paperclip-symbolic";
     pub const BACK: &str = "om-chevron-left-symbolic";
     pub const BATTERY_CHARGING: &str = "om-battery-charging-symbolic";
@@ -42,6 +43,7 @@ pub mod name {
     pub const EDIT: &str = "om-pencil-symbolic";
     pub const EXTERNAL_LINK: &str = "om-external-link-symbolic";
     pub const FILE: &str = "om-file-symbolic";
+    pub const FILTER: &str = "om-funnel-symbolic";
     pub const FIT: &str = "om-maximize-symbolic";
     pub const FOLDER: &str = "om-folder-symbolic";
     pub const FOLDER_OPEN: &str = "om-folder-open-symbolic";
@@ -50,6 +52,7 @@ pub mod name {
     pub const HEADPHONES: &str = "om-headphones-symbolic";
     pub const HIDE: &str = "om-eye-off-symbolic";
     pub const IMAGE: &str = "om-image-symbolic";
+    pub const INBOX: &str = "om-inbox-symbolic";
     pub const INFO: &str = "om-info-symbolic";
     pub const ITALIC: &str = "om-italic-symbolic";
     pub const KEY: &str = "om-key-round-symbolic";
@@ -58,6 +61,8 @@ pub mod name {
     pub const LOCATION: &str = "om-map-pin-symbolic";
     pub const LOCK: &str = "om-lock-symbolic";
     pub const MAIL: &str = "om-mail-symbolic";
+    /// A message passed on to someone else; [`FORWARD`] is the chevron that goes a page forward.
+    pub const MAIL_FORWARD: &str = "om-forward-symbolic";
     pub const MENU: &str = "om-menu-symbolic";
     pub const MICROPHONE: &str = "om-mic-symbolic";
     pub const MORE: &str = "om-ellipsis-vertical-symbolic";
@@ -70,14 +75,19 @@ pub mod name {
     pub const QUESTION: &str = "om-circle-question-mark-symbolic";
     pub const REFRESH: &str = "om-refresh-cw-symbolic";
     pub const REMOVE: &str = "om-minus-symbolic";
+    pub const REPLY: &str = "om-reply-symbolic";
+    pub const REPLY_ALL: &str = "om-reply-all-symbolic";
     pub const SAVE: &str = "om-save-symbolic";
     pub const SEARCH: &str = "om-search-symbolic";
+    pub const SEND: &str = "om-send-symbolic";
     pub const SETTINGS: &str = "om-settings-symbolic";
     pub const SHOW: &str = "om-eye-symbolic";
     pub const SIDEBAR: &str = "om-panel-left-symbolic";
     pub const STAR: &str = "om-star-symbolic";
     pub const STARRED: &str = "om-star-filled-symbolic";
     pub const TABLET: &str = "om-tablet-symbolic";
+    pub const TAG: &str = "om-tag-symbolic";
+    pub const TAGS: &str = "om-tags-symbolic";
     pub const UNAVAILABLE: &str = "om-ban-symbolic";
     pub const UP: &str = "om-chevron-up-symbolic";
     pub const UPLOAD: &str = "om-upload-symbolic";
@@ -91,6 +101,7 @@ pub mod name {
     /// Every bundled icon.
     pub const ALL: &[&str] = &[
         ADD,
+        ARCHIVE,
         ATTACH,
         BACK,
         BATTERY_CHARGING,
@@ -121,6 +132,7 @@ pub mod name {
         EDIT,
         EXTERNAL_LINK,
         FILE,
+        FILTER,
         FIT,
         FOLDER,
         FOLDER_OPEN,
@@ -129,6 +141,7 @@ pub mod name {
         HEADPHONES,
         HIDE,
         IMAGE,
+        INBOX,
         INFO,
         ITALIC,
         KEY,
@@ -137,6 +150,7 @@ pub mod name {
         LOCATION,
         LOCK,
         MAIL,
+        MAIL_FORWARD,
         MENU,
         MICROPHONE,
         MORE,
@@ -149,14 +163,19 @@ pub mod name {
         QUESTION,
         REFRESH,
         REMOVE,
+        REPLY,
+        REPLY_ALL,
         SAVE,
         SEARCH,
+        SEND,
         SETTINGS,
         SHOW,
         SIDEBAR,
         STAR,
         STARRED,
         TABLET,
+        TAG,
+        TAGS,
         UNAVAILABLE,
         UP,
         UPLOAD,

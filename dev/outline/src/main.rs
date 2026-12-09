@@ -15,6 +15,7 @@ use usvg::tiny_skia_path::{self as skia, PathSegment};
 
 /// Lucide name, then how it is drawn. Bundled as `om-<name>[-filled]-symbolic.svg`; `src/icons.rs` names each one.
 const ICONS: &[(&str, Draw)] = &[
+    ("archive", Draw::Outline),
     ("arrow-big-up-dash", Draw::Outline),
     ("ban", Draw::Outline),
     ("battery", Draw::Outline),
@@ -48,9 +49,12 @@ const ICONS: &[(&str, Draw)] = &[
     ("folder", Draw::Outline),
     ("folder-open", Draw::Outline),
     ("folder-plus", Draw::Outline),
+    ("forward", Draw::Outline),
+    ("funnel", Draw::Outline),
     ("hard-drive", Draw::Outline),
     ("headphones", Draw::Outline),
     ("image", Draw::Outline),
+    ("inbox", Draw::Outline),
     ("info", Draw::Outline),
     ("italic", Draw::Outline),
     ("key-round", Draw::Outline),
@@ -73,8 +77,11 @@ const ICONS: &[(&str, Draw)] = &[
     ("play", Draw::Outline),
     ("plus", Draw::Outline),
     ("refresh-cw", Draw::Outline),
+    ("reply", Draw::Outline),
+    ("reply-all", Draw::Outline),
     ("save", Draw::Outline),
     ("search", Draw::Outline),
+    ("send", Draw::Outline),
     ("settings", Draw::Outline),
     ("smartphone", Draw::Outline),
     ("square-check", Draw::Outline),
@@ -82,6 +89,8 @@ const ICONS: &[(&str, Draw)] = &[
     ("star", Draw::Outline),
     ("star", Draw::Filled),
     ("tablet", Draw::Outline),
+    ("tag", Draw::Outline),
+    ("tags", Draw::Outline),
     ("trash-2", Draw::Outline),
     ("triangle-alert", Draw::Outline),
     ("upload", Draw::Outline),
@@ -156,7 +165,10 @@ fn outline(group: &usvg::Group, draw: Draw, out: &mut Vec<String>) {
                 };
                 // The resolution scale sets how finely round caps and joins are approximated; icons draw at 16 to 96 px.
                 if let Some(stroked) = data.stroke(&stroke, 8.0) {
-                    out.push(path_data(&stroked));
+                    // A shape Lucide fills itself (the dot of a key or a tag) keeps its inside, in one path with its
+                    // outline: the outline alone leaves a hole there, and a second path over the hole a seam round it.
+                    let inside = p.fill().map(|_| path_data(&data)).unwrap_or_default();
+                    out.push(inside + &path_data(&stroked));
                 }
             }
             _ => {}

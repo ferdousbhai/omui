@@ -35,8 +35,9 @@ omui follows Strata's way of theming GTK 4 on an Omarchy desktop, and parts of i
 
 The files keep Lucide's geometry. Each 2px round stroke is outlined as a filled path by `dev/outline`, because GTK
 before 4.20 recolours only the fill of a symbolic icon, and the foreground colour is GTK's symbolic foreground in
-place of `currentColor`. `om-star-filled-symbolic.svg` also fills the inside of Lucide's star. The files are renamed
-with an `om-` prefix and a `-symbolic` suffix.
+place of `currentColor`. A shape Lucide fills as well as strokes, the dot of a key or a tag, keeps its fill in the
+same path. `om-star-filled-symbolic.svg` also fills the inside of Lucide's star. The files are renamed with an `om-`
+prefix and a `-symbolic` suffix.
 
 ## Dependencies
 

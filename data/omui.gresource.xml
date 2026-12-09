@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <gresources>
   <gresource prefix="/io/github/ferdousbhai/omui">
+    <file>icons/scalable/actions/om-archive-symbolic.svg</file>
     <file>icons/scalable/actions/om-arrow-big-up-dash-symbolic.svg</file>
     <file>icons/scalable/actions/om-ban-symbolic.svg</file>
     <file>icons/scalable/actions/om-battery-charging-symbolic.svg</file>
@@ -34,9 +35,12 @@
     <file>icons/scalable/actions/om-folder-open-symbolic.svg</file>
     <file>icons/scalable/actions/om-folder-plus-symbolic.svg</file>
     <file>icons/scalable/actions/om-folder-symbolic.svg</file>
+    <file>icons/scalable/actions/om-forward-symbolic.svg</file>
+    <file>icons/scalable/actions/om-funnel-symbolic.svg</file>
     <file>icons/scalable/actions/om-hard-drive-symbolic.svg</file>
     <file>icons/scalable/actions/om-headphones-symbolic.svg</file>
     <file>icons/scalable/actions/om-image-symbolic.svg</file>
+    <file>icons/scalable/actions/om-inbox-symbolic.svg</file>
     <file>icons/scalable/actions/om-info-symbolic.svg</file>
     <file>icons/scalable/actions/om-italic-symbolic.svg</file>
     <file>icons/scalable/actions/om-key-round-symbolic.svg</file>
@@ -59,8 +63,11 @@
     <file>icons/scalable/actions/om-play-symbolic.svg</file>
     <file>icons/scalable/actions/om-plus-symbolic.svg</file>
     <file>icons/scalable/actions/om-refresh-cw-symbolic.svg</file>
+    <file>icons/scalable/actions/om-reply-all-symbolic.svg</file>
+    <file>icons/scalable/actions/om-reply-symbolic.svg</file>
     <file>icons/scalable/actions/om-save-symbolic.svg</file>
     <file>icons/scalable/actions/om-search-symbolic.svg</file>
+    <file>icons/scalable/actions/om-send-symbolic.svg</file>
     <file>icons/scalable/actions/om-settings-symbolic.svg</file>
     <file>icons/scalable/actions/om-smartphone-symbolic.svg</file>
     <file>icons/scalable/actions/om-square-check-symbolic.svg</file>
@@ -68,6 +75,8 @@
     <file>icons/scalable/actions/om-star-filled-symbolic.svg</file>
     <file>icons/scalable/actions/om-star-symbolic.svg</file>
     <file>icons/scalable/actions/om-tablet-symbolic.svg</file>
+    <file>icons/scalable/actions/om-tag-symbolic.svg</file>
+    <file>icons/scalable/actions/om-tags-symbolic.svg</file>
     <file>icons/scalable/actions/om-trash-2-symbolic.svg</file>
     <file>icons/scalable/actions/om-triangle-alert-symbolic.svg</file>
     <file>icons/scalable/actions/om-upload-symbolic.svg</file>
