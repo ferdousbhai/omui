@@ -109,7 +109,8 @@ fn main() {
     for (name, draw) in ICONS {
         let svg =
             fs::read_to_string(Path::new(source).join(format!("{name}.svg"))).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default(), &usvg::Resolvers::default())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
         let mut paths = Vec::new();
         outline(tree.root(), *draw, &mut paths);
         let suffix = if *draw == Draw::Filled { "-filled" } else { "" };

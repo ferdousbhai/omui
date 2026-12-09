@@ -8,6 +8,6 @@ license = "MIT"
 publish = false
 
 [dependencies]
-usvg = { version = "0.45", default-features = false }
+usvg = { version = "0.51", default-features = false }
 
 [workspace]
