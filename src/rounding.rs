@@ -30,6 +30,8 @@ pub struct Rounding {
     /// A query is running, and whether an event came while it was: it may have read the value from before.
     asking: Cell<bool>,
     again: Cell<bool>,
+    query_timeout: Duration,
+    first_retry: Duration,
     retry: Cell<Duration>,
     /// The query that is running or ran last, and the task that listens: both stopped when this is dropped.
     query: RefCell<Option<glib::JoinHandle<()>>>,
@@ -59,6 +61,16 @@ impl Rounding {
     /// reloaded. `changed` runs on the main loop each time the value differs from the last. With no `hyprctl` the
     /// rounding is 0 and stays so. Tests pass a script and a socket of their own.
     pub fn follow(hyprctl: Option<PathBuf>, events: Option<PathBuf>, changed: impl Fn(i32) + 'static) -> Rc<Self> {
+        Self::follow_with(hyprctl, events, QUERY_TIMEOUT, FIRST_RETRY, changed)
+    }
+
+    fn follow_with(
+        hyprctl: Option<PathBuf>,
+        events: Option<PathBuf>,
+        query_timeout: Duration,
+        first_retry: Duration,
+        changed: impl Fn(i32) + 'static,
+    ) -> Rc<Self> {
         let rounding = Rc::new(Self {
             // Without a hyprctl to ask there is nothing an event could lead to.
             events: events.filter(|_| hyprctl.is_some()),
@@ -66,7 +78,9 @@ impl Rounding {
             radius: Cell::new(0),
             asking: Cell::new(false),
             again: Cell::new(false),
-            retry: Cell::new(FIRST_RETRY),
+            query_timeout,
+            first_retry,
+            retry: Cell::new(first_retry),
             query: RefCell::new(None),
             listener: RefCell::new(None),
             changed: Box::new(changed),
@@ -90,8 +104,9 @@ impl Rounding {
             return;
         }
         let weak = Rc::downgrade(self);
+        let timeout = self.query_timeout;
         let task = glib::spawn_future_local(async move {
-            let answer = query(&hyprctl).await;
+            let answer = query(&hyprctl, timeout).await;
             let Some(this) = weak.upgrade() else { return };
             this.asking.set(false);
             // No answer leaves the rounding as it was: a compositor mid-reload is not a reason to square the corners.
@@ -118,7 +133,7 @@ impl Rounding {
                 if let Ok(connection) = gio::SocketClient::new().connect_future(&address).await {
                     match weak.upgrade() {
                         Some(this) => {
-                            this.retry.set(FIRST_RETRY);
+                            this.retry.set(this.first_retry);
                             this.ask();
                         }
                         None => return,
@@ -157,7 +172,7 @@ impl Drop for Rounding {
 
 /// `hyprctl -j getoption decoration:rounding`, whose answer is `{"option": …, "int": 4, "set": true}`. None when it
 /// cannot be run, fails, does not answer in time, or says something else.
-async fn query(hyprctl: &Path) -> Option<i32> {
+async fn query(hyprctl: &Path, timeout: Duration) -> Option<i32> {
     struct KillOnDrop(Option<gio::Subprocess>);
     impl Drop for KillOnDrop {
         fn drop(&mut self) {
@@ -175,7 +190,7 @@ async fn query(hyprctl: &Path) -> Option<i32> {
     let flags = gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE;
     let mut guard = KillOnDrop(Some(gio::Subprocess::newv(&arguments, flags).ok()?));
     let process = guard.0.as_ref()?.clone();
-    let Ok(answer) = glib::future_with_timeout(QUERY_TIMEOUT, process.communicate_utf8_future(None)).await else {
+    let Ok(answer) = glib::future_with_timeout(timeout, process.communicate_utf8_future(None)).await else {
         return None;
     };
     guard.0 = None;
@@ -228,10 +243,16 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
 
         let seen = Rc::new(RefCell::new(Vec::new()));
-        let rounding = Rounding::follow(Some(hyprctl), Some(socket), {
-            let seen = seen.clone();
-            move |radius| seen.borrow_mut().push(radius)
-        });
+        let rounding = Rounding::follow_with(
+            Some(hyprctl),
+            Some(socket),
+            Duration::from_millis(500),
+            Duration::from_millis(40),
+            {
+                let seen = seen.clone();
+                move |radius| seen.borrow_mut().push(radius)
+            },
+        );
         assert_eq!(rounding.radius(), 0, "square until hyprctl has answered");
         // Once at the start, and once more when the event socket connects.
         let mut hyprland = None;
@@ -245,11 +266,11 @@ mod tests {
         let mut hyprland = hyprland.unwrap();
 
         answer(&dir, 10);
-        testing::spin_for(300);
+        testing::spin_for(80);
         assert_eq!(calls(&dir), 2, "nothing asks while nothing is announced");
         // Events arrive in pieces; only a whole configreloaded line counts.
         hyprland.write_all(b"activewindow>>kitty,\xff~\nconfigrel").unwrap();
-        testing::spin_for(150);
+        testing::spin_for(60);
         assert_eq!(calls(&dir), 2);
         hyprland.write_all(b"oaded>>\n").unwrap();
         assert!(testing::spin_until(5000, || rounding.radius() == 10 && !rounding.asking.get()));
@@ -282,7 +303,13 @@ mod tests {
         let hyprctl = fake_hyprctl(&dir);
         answer(&dir, 4);
         let socket = dir.join("events.sock");
-        let rounding = Rounding::follow(Some(hyprctl), Some(socket.clone()), |_| {});
+        let rounding = Rounding::follow_with(
+            Some(hyprctl),
+            Some(socket.clone()),
+            Duration::from_millis(500),
+            Duration::from_millis(40),
+            |_| {},
+        );
         assert!(testing::spin_until(5000, || rounding.radius() == 4));
 
         answer(&dir, 8);
@@ -302,7 +329,7 @@ mod tests {
         let _main = testing::main_loop();
         let dir = testing::temp_dir("rounding-none");
         let rounding = Rounding::follow(None, Some(dir.join("events.sock")), |_| panic!("nothing changes"));
-        testing::spin_for(100);
+        testing::spin_for(40);
         assert_eq!(rounding.radius(), 0);
         assert!(rounding.events.is_none() && rounding.listener.borrow().is_none());
         // A hyprctl that is not there, or hangs, is no answer either.
@@ -310,9 +337,41 @@ mod tests {
         let hanging = dir.join("hyprctl");
         std::fs::write(&hanging, "#!/bin/sh\nsleep 30\n").unwrap();
         std::fs::set_permissions(&hanging, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let slow = Rounding::follow(Some(hanging), None, |_| panic!("nothing changes"));
+        let slow = Rounding::follow_with(
+            Some(hanging.clone()),
+            None,
+            Duration::from_millis(120),
+            Duration::from_millis(40),
+            |_| panic!("nothing changes"),
+        );
         assert!(testing::spin_until(5000, || !slow.asking.get() && !missing.asking.get()));
         assert_eq!((missing.radius(), slow.radius()), (0, 0));
+        // Dropping Rounding while hyprctl is still running kills the subprocess instead of leaking it.
+        let pid_file = dir.join("child.pid");
+        let tracked = dir.join("hyprctl-drop");
+        std::fs::write(
+            &tracked,
+            format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", pid_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tracked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dropped = Rounding::follow_with(
+            Some(tracked),
+            None,
+            Duration::from_secs(5),
+            Duration::from_millis(40),
+            |_| panic!("nothing changes"),
+        );
+        assert!(testing::spin_until(5000, || pid_file.exists()));
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        drop(dropped);
+        assert!(
+            testing::spin_until(2000, || {
+                !std::path::Path::new(&format!("/proc/{pid}")).exists()
+                    || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "))
+            }),
+            "dropping Rounding kills its running hyprctl subprocess"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

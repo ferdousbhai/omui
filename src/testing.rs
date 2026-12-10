@@ -28,10 +28,10 @@ impl Drop for MainLoop {
     fn drop(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut quiet = 0;
-        while quiet < 20 && Instant::now() < deadline {
+        while quiet < 5 && Instant::now() < deadline {
             quiet = if CONTEXT.iteration(false) { 0 } else { quiet + 1 };
             if quiet > 0 {
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
     }
@@ -64,7 +64,7 @@ pub fn spin_until(milliseconds: u64, mut done: impl FnMut() -> bool) -> bool {
         if Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 

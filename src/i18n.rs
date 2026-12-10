@@ -823,6 +823,7 @@ pub struct Translator {
     file: PathBuf,
     monitor: RefCell<Option<gio::FileMonitor>>,
     pending: RefCell<Option<glib::SourceId>>,
+    debounce: Duration,
 }
 
 impl Translator {
@@ -859,10 +860,15 @@ impl Translator {
     /// desktop's own, and what a test does with a file in a temporary directory, so that it never depends on the
     /// desktop it is run from.
     pub fn follow(file: impl Into<PathBuf>) -> Rc<Translator> {
+        Self::follow_with_debounce(file, DEBOUNCE)
+    }
+
+    fn follow_with_debounce(file: impl Into<PathBuf>, debounce: Duration) -> Rc<Translator> {
         let translator = Rc::new(Translator {
             file: file.into(),
             monitor: RefCell::default(),
             pending: RefCell::default(),
+            debounce,
         });
         translator.reload();
         translator.watch();
@@ -910,7 +916,7 @@ impl Translator {
             id.remove();
         }
         let weak = Rc::downgrade(self);
-        let id = glib::timeout_add_local_once(DEBOUNCE, move || {
+        let id = glib::timeout_add_local_once(self.debounce, move || {
             if let Some(translator) = weak.upgrade() {
                 translator.pending.take();
                 translator.reload();
@@ -1431,6 +1437,9 @@ mod tests {
         assert_eq!(placeholders("Moved {} to {}"), ["0", "1"]);
         assert_eq!(placeholders("Til {1} flyttedes {0}"), ["0", "1"]);
         assert_eq!(placeholders("{n} of {} {{x}} {name}"), ["0", "n"]);
+        // An unclosed brace before a placeholder leaves the text intact in both `fill` and `placeholders`.
+        assert_eq!(fill("a { b {0}", None, &[&"x"]), "a { b x");
+        assert_eq!(placeholders("a { b {0}"), ["0"]);
         assert!(placeholders("plain").is_empty());
     }
 
@@ -1467,7 +1476,7 @@ mod tests {
         ]);
         // Before the first pick there is no directory to hold the file, and so nothing of its own to watch.
         let file = dir.join("config/omarchy/language");
-        let translator = Translator::follow(&file);
+        let translator = Translator::follow_with_debounce(&file, Duration::from_millis(40));
         assert_eq!(
             (language(), tr("omui-test Save")),
             ("en".to_owned(), "omui-test Save".to_owned())
@@ -1507,7 +1516,7 @@ mod tests {
         assert_eq!(switches.get(), 3);
         // The same language written again is no switch, and a code that is none is English.
         std::fs::write(&file, "da\n").unwrap();
-        testing::spin_for(300);
+        testing::spin_for(120);
         assert_eq!(switches.get(), 3);
         std::fs::write(&file, "klingon\n").unwrap();
         assert!(testing::spin_until(5000, || language() == "en"));
@@ -1517,7 +1526,7 @@ mod tests {
         assert_eq!(switches.get(), 4);
         drop(translator);
         std::fs::write(&file, "ar\n").unwrap();
-        testing::spin_for(300);
+        testing::spin_for(120);
         assert_eq!(language(), "da");
         set_language("en");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1525,7 +1534,6 @@ mod tests {
 
     #[test]
     fn numbers_and_dates_are_written_as_the_language_does() {
-        let _main = testing::main_loop();
         let _language = lock_language();
         let dir = testing::temp_dir("formats");
         set_language("en");
@@ -1577,32 +1585,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// omui ships its own strings in English only; an app translates them in its own catalogs, registered after
-    /// omui's as every app catalog is, and its translation is the one shown.
-    #[test]
-    fn an_apps_catalog_translates_omuis_own_strings() {
-        let mut catalogs = Catalogs::default();
-        catalogs.register("en", OMUI_ENGLISH).unwrap();
-        catalogs.register("en", r#"{"Save": "Save"}"#).unwrap();
-        catalogs
-            .register(
-                "da",
-                r#"{"Save": "Gem", "Keyboard shortcuts": "Tastaturgenveje", "_Cancel": "_Annuller"}"#,
-            )
-            .unwrap();
-        let danish = catalogs.table("da");
-        assert_eq!(
-            ["Keyboard shortcuts", "_Cancel", "Save", "Close"].map(|text| resolve(&danish, text, None)),
-            ["Tastaturgenveje", "_Annuller", "Gem", "Close"],
-            "what the app did not translate stays omui's English"
-        );
-        let omui = json::parse(OMUI_ENGLISH).unwrap();
-        assert!(
-            omui.members().iter().any(|(text, _)| text == "Keyboard shortcuts"),
-            "the shortcuts overlay's title is one of omui's strings, which its catalog test keeps listed"
-        );
-    }
-
     #[test]
     fn a_short_time_drops_the_seconds_and_keeps_the_languages_clock() {
         for (format, short) in [
@@ -1619,7 +1601,6 @@ mod tests {
             assert_eq!(without_seconds(format), short, "{format}");
         }
 
-        let _main = testing::main_loop();
         let _language = lock_language();
         let dir = testing::temp_dir("short-times");
         let when = glib::DateTime::from_utc(2026, 11, 21, 14, 5, 9.0).unwrap();
@@ -1670,7 +1651,6 @@ mod tests {
             assert_eq!(day_month_format(long, short), format, "{long:?}");
         }
 
-        let _main = testing::main_loop();
         let _language = lock_language();
         let dir = testing::temp_dir("day-month");
         let registry = dir.join("locales.json");

@@ -871,7 +871,7 @@ mod tests {
                 bind_tooltip(row.widget(), "Tip");
                 bind_label(&make(a, b), &"After a call");
                 let tr = 5; let x = tr + 1; other.attr("Not ours");
-                let e = 'é'; let j = tr("After a wide character");
+                let e = 'é'; let sq = '\''; let j = tr("After a wide character");
             }
             macro_rules! mine { ($text:expr) => { tr($text) }; }
             #[cfg(test)]
@@ -911,6 +911,9 @@ mod tests {
                 "Trash",
             ]
         );
+        // Inner `#![cfg(test)]` skips the entire file, and truncated escapes never panic.
+        assert!(texts("#![cfg(test)]\nfn a() { tr(\"One\"); }\nfn b() { tr(\"Two\"); }\n").is_empty());
+        let _ = found(r#"fn f() { tr("\x"); tr("\u{"); }"#);
     }
 
     #[test]
@@ -933,7 +936,6 @@ mod tests {
     /// An app as its test would see it: sources and catalogs in a directory.
     #[test]
     fn an_apps_catalogs_are_checked_against_its_sources() {
-        let _main = testing::main_loop();
         let dir = testing::temp_dir("catalogs");
         let write = |name: &str, contents: &str| {
             let path = dir.join(name);
@@ -958,7 +960,7 @@ mod tests {
         write(
             "src/i18n/en.json",
             r#"{"Save": "Save", "Mine": "Mine", "Moved {} to {}": "Moved {} to {}",
-                "{n} clips": {"one": "{n} clip", "other": "{n} clips"}}"#,
+                "{n} clips": {"other": "{n} clips", "one": "{n} clip"}}"#,
         );
         write(
             "src/i18n/da.json",
@@ -1046,6 +1048,19 @@ mod tests {
                 "ru.json: \"{n} clips\": many has other placeholders than the English",
                 "ru.json: \"{n} clips\": other has other placeholders than the English",
             ]
+        );
+        // Empty `one` in en.json is rejected.
+        write(
+            "src/i18n/en.json",
+            r#"{"Save": "Save", "Mine": "Mine", "Moved {} to {}": "Moved {} to {}", "New": "New",
+                "{n} clips": {"one": "", "other": "{n} clips"}}"#,
+        );
+        assert!(
+            check()
+                .problems()
+                .iter()
+                .any(|p| p.contains("en.json: counted, so needs its one form")),
+            "empty one form in en.json is flagged"
         );
         assert_eq!(
             CatalogCheck::new(dir.join("nowhere"), dir.join("nowhere"))

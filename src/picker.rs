@@ -435,11 +435,7 @@ impl Portal {
             Some(PORTAL),
             gio::DBusSignalFlags::NONE,
             move |signal| {
-                // NameOwnerChanged is (name, old_owner, new_owner). Only a portal that owned the name and left (or
-                // was replaced) lost a dialog; an empty old_owner is the portal starting up on first call.
-                let had_owner = signal.parameters.n_children() >= 2
-                    && signal.parameters.child_value(1).str().is_some_and(|s| !s.is_empty());
-                if had_owner {
+                if owner_left(signal.parameters) {
                     lost(&weak, generation);
                 }
             },
@@ -544,6 +540,12 @@ impl Portal {
             self.finish(Some(generation), answer, false);
         }
     }
+}
+
+/// Whether a `NameOwnerChanged(name, old_owner, new_owner)` signal means a portal that held a dialog left or was
+/// replaced: an empty `old_owner` is the portal auto-starting on the first call, not disappearing.
+fn owner_left(parameters: &glib::Variant) -> bool {
+    parameters.n_children() >= 2 && parameters.child_value(1).str().is_some_and(|s| !s.is_empty())
 }
 
 /// The portal went away with the dialog open.
@@ -1029,6 +1031,19 @@ mod tests {
         let portal = TestPortal::start(&dir);
         let picker = PortalFilePicker::on_connection(&portal.client);
 
+        // NameOwnerChanged with empty old_owner is the portal auto-starting, not disappearing.
+        assert!(!owner_left(&(PORTAL, "", ":1.42").to_variant()));
+        assert!(owner_left(&(PORTAL, ":1.42", "").to_variant()));
+        assert!(owner_left(&(PORTAL, ":1.42", ":1.99").to_variant()));
+
+        // Cancelling before the request even reaches the bus cancels it without contacting the portal.
+        let (cancelled_early, done) = answer();
+        picker.open(PickOptions::new("Cancelled early"), done);
+        picker.cancel();
+        assert!(testing::spin_until(5000, || cancelled_early.borrow().is_some()));
+        assert_eq!(cancelled_early.take(), Some(Err(PickError::Cancelled)));
+        assert_eq!(portal.requests.borrow().len(), 0);
+
         // The portal refuses: no backend for file dialogs.
         portal.mood.set(Mood::Refuses);
         let (got, done) = answer();
@@ -1048,10 +1063,10 @@ mod tests {
 
         // The portal never says it has the request: given up after the timeout.
         portal.mood.set(Mood::Silent);
-        picker.set_timeout(Duration::from_millis(400));
+        picker.set_timeout(Duration::from_millis(120));
         let (got, done) = answer();
         picker.open(PickOptions::new("Open"), done);
-        testing::spin_for(100);
+        testing::spin_for(30);
         assert!(got.borrow().is_none(), "not before its time");
         assert!(testing::spin_until(5000, || got.borrow().is_some()));
         let silent = got.take().unwrap().unwrap_err();
@@ -1106,20 +1121,15 @@ mod tests {
                 "The desktop's file chooser stopped while it was open."
             )
         );
-        // And with no portal left to ask, the next request fails too rather than waiting.
+        // And with no portal left to ask, the next request fails immediately as unavailable (never auto-activating
+        // a host portal on the isolated test bus).
         let (got, done) = answer();
         picker.open(PickOptions::new("Open"), done);
         assert!(testing::spin_until(5000, || got.borrow().is_some()));
-        // The bus may tell this request too that the portal left, if it says so late.
         let missing = got.take().unwrap().unwrap_err();
-        match &missing {
-            PickError::Unavailable(_) => {
-                assert_eq!(missing.to_string(), "No file chooser is available on this desktop.");
-                assert!(missing.detail().is_some(), "GIO's words, for the log");
-            }
-            PickError::Lost => {}
-            _ => panic!("{missing:?}"),
-        }
+        assert!(matches!(missing, PickError::Unavailable(_)), "{missing:?}");
+        assert_eq!(missing.to_string(), "No file chooser is available on this desktop.");
+        assert!(missing.detail().is_some(), "GIO's words, for the log");
         drop(portal);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1143,27 +1153,9 @@ mod tests {
             Some(Ok(vec![PathBuf::from("/tmp/own.txt")])),
             "then its own"
         );
-        assert_eq!(fake.asked().len(), 2, "both asked");
-    }
-
-    #[test]
-    fn a_fake_answers_what_it_was_given_and_remembers_what_it_was_asked() {
-        let fake = FakeFilePicker::new();
-        fake.answer(Ok(vec![PathBuf::from("/tmp/in.txt")]));
-        // What an app holds: the trait, not the portal.
-        let picker: &dyn FilePicker = &fake;
         let (got, done) = answer();
-        picker.open(PickOptions::new("Open"), done);
-        assert_eq!(got.take(), Some(Ok(vec![PathBuf::from("/tmp/in.txt")])));
-        let (got, done) = answer();
-        picker.save(PickOptions::new("Save as"), done);
-        assert_eq!(
-            got.take(),
-            Some(Err(PickError::Cancelled)),
-            "with no answer left, the dialog was closed"
-        );
-        let asked = fake.asked();
-        assert_eq!((asked[0].0, asked[0].1.title.as_str()), (false, "Open"));
-        assert_eq!((asked[1].0, asked[1].1.title.as_str()), (true, "Save as"));
+        fake.save(PickOptions::new("Save"), done);
+        assert_eq!(got.take(), Some(Err(PickError::Cancelled)), "empty queue cancels");
+        assert_eq!(fake.asked().len(), 3, "all asked");
     }
 }

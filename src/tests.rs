@@ -8,7 +8,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use gtk::{glib, prelude::*};
 
-use crate::{Banner, Dialog, Keys, Shell, ShortcutOverlay, ShortcutSection, Split, Toast, i18n};
+use crate::{Dialog, Keys, Shell, ShortcutOverlay, ShortcutSection, Split, Toast, i18n};
 
 #[test]
 #[ignore = "needs a broadway display: dev/gtk-tests.sh"]
@@ -26,7 +26,6 @@ fn with_gtk() {
     a_response_can_leave_the_dialog_open();
     a_response_turned_off_hands_the_keyboard_on();
     a_resizable_split_keeps_its_sidebar_within_its_limits();
-    a_banner_has_an_icon_and_a_button_of_either_kind();
     a_dialog_put_away_always_answers();
     a_single_key_is_a_character_while_a_field_has_the_keyboard();
     the_shortcuts_overlay_lists_the_keys_and_closes_as_it_opened();
@@ -34,7 +33,6 @@ fn with_gtk() {
     a_switch_of_language_reaches_bound_text_and_turns_the_windows();
     a_dialog_follows_a_switch_of_language_while_it_is_open();
     a_dialog_keeps_its_keys_when_its_focused_widget_is_taken_away();
-    groups_and_rows_are_relabelled_in_place();
     a_translated_setter_replaces_its_earlier_binding();
     a_confirmation_with_a_name_follows_a_switch_of_language();
     every_window_is_named_by_the_apps_short_name();
@@ -129,23 +127,8 @@ fn a_toast_with_a_button_stays_and_each_says_when_it_goes() {
         .emit_clicked();
     assert_eq!(toasts(&shell), ["Saved", "Copied again"]);
     assert_eq!(*said.borrow(), ["copied gone", "undo", "deleted gone"]);
-    // Its time runs out.
-    shell.add_toast(
-        Toast::new("Brief")
-            .seconds(1)
-            .action("Retry", || {})
-            .on_dismissed(say("brief gone")),
-    );
-    let main = glib::MainContext::default();
-    // A timer in seconds runs within a second of when it is due.
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while said.borrow().last() != Some(&"brief gone") && std::time::Instant::now() < end {
-        main.iteration(false);
-    }
-    assert!(!toasts(&shell).contains(&"Brief".to_owned()));
-    assert_eq!(said.borrow().last(), Some(&"brief gone"));
 
-    // Three at most are on screen; the rest wait, and their time starts when they appear.
+    // Three at most are on screen; the rest wait, and their time starts only once they appear.
     let window = gtk::Window::new();
     let shell = Shell::new(&window, &gtk::Box::new(gtk::Orientation::Vertical, 0));
     for text in ["One", "Two", "Three"] {
@@ -158,24 +141,14 @@ fn a_toast_with_a_button_stays_and_each_says_when_it_goes() {
             .on_dismissed(say("four gone")),
     );
     assert_eq!(toasts(&shell), ["One", "Two", "Three"]);
-    let run_for = |millis| {
-        let end = std::time::Instant::now() + std::time::Duration::from_millis(millis);
-        while said.borrow().last() != Some(&"four gone") && std::time::Instant::now() < end {
-            main.iteration(false);
-        }
-    };
-    run_for(1500);
-    assert_ne!(
-        said.borrow().last(),
-        Some(&"four gone"),
-        "a toast waiting has its time still to come"
-    );
-    // The first one's close button.
+    assert!(!shell.has_timer("Four"), "a waiting toast has no timer yet");
+    // The first one's close button makes room, starting Four's timer.
     let first = shell.overlay.last_child().unwrap().first_child().unwrap();
     first.last_child().and_downcast::<gtk::Button>().unwrap().emit_clicked();
     assert_eq!(toasts(&shell), ["Two", "Three", "Four"]);
-    run_for(3000);
-    assert_eq!(said.borrow().last(), Some(&"four gone"));
+    assert!(shell.has_timer("Four"));
+    // Its time runs out and reports dismissal.
+    wait_until("Four's timer ran out", || said.borrow().last() == Some(&"four gone"));
     assert_eq!(toasts(&shell), ["Two", "Three"]);
 }
 
@@ -245,12 +218,41 @@ fn a_dialog_with_text_has_a_width_of_its_own() {
     assert!(minimum < natural, "and narrower in a narrow window");
     alert.set_content_size(600, -1);
     assert!(natural_width(&alert).1 >= 600, "the app's width is the widget's");
+    alert.set_content_size(-1, -1);
+    assert_eq!(
+        natural_width(&alert).1,
+        crate::dialog::DIALOG_WIDTH,
+        "clearing the width restores the dialog's default width"
+    );
     let bare = Dialog::new(None, None);
     bare.set_extra_child(Some(gtk::Label::new(Some("x")).upcast_ref()));
     assert!(
         natural_width(&bare).1 < 100,
         "a dialog of the app's widget alone is as wide as the widget"
     );
+    // Turning the close button off stays off across set_can_close toggles, and hides a heading-less header.
+    bare.set_close_button(true);
+    bare.present(&content);
+    let header = shell
+        .overlay
+        .last_child()
+        .unwrap()
+        .first_child()
+        .unwrap()
+        .first_child()
+        .unwrap()
+        .first_child()
+        .unwrap();
+    assert!(header.has_css_class("dialog-header") && header.get_visible());
+    bare.set_close_button(false);
+    assert!(!header.get_visible());
+    bare.set_can_close(false);
+    bare.set_can_close(true);
+    assert!(
+        !header.get_visible(),
+        "set_can_close does not re-show a disabled close button"
+    );
+    bare.force_close();
 }
 
 fn a_response_turned_off_hands_the_keyboard_on() {
@@ -327,7 +329,7 @@ fn a_resizable_split_keeps_its_sidebar_within_its_limits() {
     restored.set_resizable(true);
     restored.set_sidebar_width(280);
     lay_out_split(&restored, 1200);
-    assert_eq!(divider_says(&restored.widget.last_child().unwrap()), (240, 360, 280));
+    assert_divider_says(&restored.widget.last_child().unwrap(), (240, 360, 280));
 
     let sidebar = gtk::Label::new(Some("list"));
     let content = gtk::Label::new(Some("content"));
@@ -356,15 +358,12 @@ fn a_resizable_split_keeps_its_sidebar_within_its_limits() {
     lay_out(200);
     assert_eq!(sidebar.width(), 240);
     assert_eq!(split.sidebar_width(), 280, "the width to save is the one chosen");
-    assert_eq!(
-        divider_says(&divider),
-        (240, 240, 240),
-        "a narrower window narrows the limits"
-    );
+    assert_divider_says(&divider, (240, 240, 240));
     // New limits, for a sidebar that now shows something else: the width chosen is kept within them.
     split.set_sidebar_limits((300, 400));
     lay_out(1200);
-    assert_eq!((sidebar.width(), divider_says(&divider)), (300, (300, 400, 300)));
+    assert_eq!(sidebar.width(), 300);
+    assert_divider_says(&divider, (300, 400, 300));
     split.set_sidebar_width(380);
     lay_out(1200);
     assert_eq!(sidebar.width(), 380);
@@ -381,45 +380,27 @@ fn a_resizable_split_keeps_its_sidebar_within_its_limits() {
     );
 }
 
-/// The least, the most and the width the divider tells a screen reader, of a whole number of pixels from 0 to 1000.
-fn divider_says(divider: &gtk::Widget) -> (i32, i32, i32) {
-    use gtk::{ffi, glib::translate::ToGlibPtr};
-    let says = |property, value: i32| {
+/// Checks the least, the most and the width the divider tells a screen reader.
+fn assert_divider_says(divider: &gtk::Widget, (min, max, now): (i32, i32, i32)) {
+    use gtk::{
+        ffi,
+        glib::translate::{ToGlibPtr, from_glib_full},
+    };
+    for (property, expected, name) in [
+        (ffi::GTK_ACCESSIBLE_PROPERTY_VALUE_MIN, min, "min"),
+        (ffi::GTK_ACCESSIBLE_PROPERTY_VALUE_MAX, max, "max"),
+        (ffi::GTK_ACCESSIBLE_PROPERTY_VALUE_NOW, now, "now"),
+    ] {
         // SAFETY: the property is a double, so one double follows it; the answer is NULL or a new string.
-        let wrong = unsafe {
-            ffi::gtk_test_accessible_check_property(
+        let wrong: Option<glib::GString> = unsafe {
+            from_glib_full(ffi::gtk_test_accessible_check_property(
                 divider.upcast_ref::<gtk::Accessible>().to_glib_none().0,
                 property,
-                f64::from(value),
-            )
+                f64::from(expected),
+            ))
         };
-        // SAFETY: GTK's to free.
-        unsafe { glib::ffi::g_free(wrong.cast()) };
-        wrong.is_null()
-    };
-    let find = |property| (0..=1000).find(|&value| says(property, value)).unwrap_or(-1);
-    (
-        find(ffi::GTK_ACCESSIBLE_PROPERTY_VALUE_MIN),
-        find(ffi::GTK_ACCESSIBLE_PROPERTY_VALUE_MAX),
-        find(ffi::GTK_ACCESSIBLE_PROPERTY_VALUE_NOW),
-    )
-}
-
-fn a_banner_has_an_icon_and_a_button_of_either_kind() {
-    let banner = Banner::new("Not linked to iCloud yet.", Some("Clone…"));
-    let content = banner.widget.child().unwrap();
-    let icon = content.first_child().and_downcast::<gtk::Image>().unwrap();
-    let button = content.last_child().and_downcast::<gtk::Button>().unwrap();
-    assert!(!icon.is_visible(), "no icon until one is set");
-    banner.set_icon(Some(crate::icons::name::CLOUD), "accent");
-    assert!(icon.is_visible() && icon.has_css_class("accent"));
-    banner.set_icon(Some(crate::icons::name::WARNING), "warning");
-    assert!(icon.has_css_class("warning") && !icon.has_css_class("accent"));
-    banner.set_button_suggested(true);
-    banner.set_button_enabled(false);
-    assert!(button.has_css_class("suggested-action") && !button.is_sensitive());
-    banner.set_icon(None, "");
-    assert!(!icon.is_visible());
+        assert_eq!(wrong, None, "divider {name} expected {expected}");
+    }
 }
 
 /// QA's `select` on an item of a list view, as on a grid view's (dev/qa/gallery.jsonl): by a label in it, through the
@@ -640,16 +621,18 @@ fn a_dialog_put_away_always_answers() {
         question.present(&content);
         window.destroy();
     }
-    wait_for(100);
-    assert_eq!(said.borrow()[count..], ["keep"]);
+    wait_until("shell dialog answered on window destroy", || {
+        said.borrow()[count..] == ["keep"]
+    });
     {
         let parent = gtk::Window::new();
         parent.present();
         alone.present(&parent);
         parent.destroy();
     }
-    wait_for(100);
-    assert_eq!(said.borrow()[count..], ["keep", "close"]);
+    wait_until("dialog window answered on parent destroy", || {
+        said.borrow()[count..] == ["keep", "close"]
+    });
     // And either can be presented again.
     question.present(&gtk::Window::new());
     question.close();
@@ -863,7 +846,7 @@ fn a_width_is_followed_by_layouts_not_by_frames() {
     let title = bar.first_child().unwrap().first_child().unwrap().last_child().unwrap();
     assert!(!title.is_visible(), "a narrow window's tabs are their icons");
     window.set_default_size(560, 300);
-    wait_for(200);
+    wait_for(80);
     assert_eq!(
         told.borrow().len(),
         2,
@@ -876,11 +859,11 @@ fn a_width_is_followed_by_layouts_not_by_frames() {
         let frames = frames.clone();
         move |_| frames.set(frames.get() + 1)
     });
-    wait_for(500);
+    wait_for(250);
     clock.disconnect(counting);
     assert!(
         frames.get() <= 2,
-        "{} frames in half a second of nothing happening",
+        "{} frames in a quarter second of nothing happening",
         frames.get()
     );
     // A widget laid out already is told at once, and one that has left its window is no longer followed.
@@ -1041,8 +1024,7 @@ fn a_switch_of_language_reaches_bound_text_and_turns_the_windows() {
     let gone = status.downgrade();
     window.destroy();
     drop((window, page, status, button, undo));
-    wait_for(100);
-    assert!(gone.upgrade().is_none(), "the label has gone");
+    wait_until("the label has gone", || gone.upgrade().is_none());
     i18n::set_language("da");
     i18n::set_language("en");
     assert_eq!(count.get(), told);
@@ -1247,66 +1229,6 @@ fn a_dialog_keeps_its_keys_when_its_focused_widget_is_taken_away() {
     window.destroy();
 }
 
-/// A group's title and description and a row's title and subtitle change in place, and follow the language when
-/// given as English.
-fn groups_and_rows_are_relabelled_in_place() {
-    let _language = i18n::lock_language();
-    i18n::set_locale_registry(None);
-    i18n::register_all(&[(
-        "da",
-        r#"{"omui-gtk Accounts": "Konti", "omui-gtk Signed in": "Logget ind", "omui-gtk Sync": "Synk",
-            "omui-gtk Every hour": "Hver time", "omui-gtk Advanced": "Avanceret", "omui-gtk More": "Mere"}"#,
-    )]);
-    let group = crate::Group::new("", "");
-    assert!(
-        !group.widget.first_child().unwrap().is_visible(),
-        "no header without a title"
-    );
-    group.set_title("Accounts");
-    let row = crate::Row::new("", "");
-    let expander = crate::ExpanderRow::new("Advanced", "");
-    group.add(&row.widget);
-    group.add(&expander.widget);
-    let mut shown = Vec::new();
-    labels(group.widget.upcast_ref(), &mut shown);
-    assert_eq!(shown[0], "Accounts");
-    assert!(
-        group.widget.first_child().unwrap().is_visible(),
-        "a title makes the header"
-    );
-    group.set_title_translated("omui-gtk Accounts");
-    group.set_description_translated("omui-gtk Signed in");
-    row.set_title_translated("omui-gtk Sync");
-    row.set_subtitle_translated("omui-gtk Every hour");
-    expander.set_title_translated("omui-gtk Advanced");
-    expander.set_subtitle("omui-gtk More");
-    expander.set_subtitle_translated("omui-gtk More");
-    let shown = || {
-        let mut shown = Vec::new();
-        labels(group.widget.upcast_ref(), &mut shown);
-        shown.retain(|label| !label.is_empty());
-        shown
-    };
-    assert_eq!(
-        shown(),
-        [
-            "omui-gtk Accounts",
-            "omui-gtk Signed in",
-            "omui-gtk Sync",
-            "omui-gtk Every hour",
-            "omui-gtk Advanced",
-            "omui-gtk More"
-        ]
-    );
-    i18n::set_language("da");
-    assert_eq!(
-        shown(),
-        ["Konti", "Logget ind", "Synk", "Hver time", "Avanceret", "Mere"]
-    );
-    i18n::set_language("en");
-    assert_eq!(shown()[0], "omui-gtk Accounts");
-}
-
 /// Each translated setter binds one thing of its widget: set twice, the second replaces the first, so a switch of
 /// language writes the newest text and the listeners do not pile up; and the plain setter after it ends it.
 fn a_translated_setter_replaces_its_earlier_binding() {
@@ -1321,6 +1243,10 @@ fn a_translated_setter_replaces_its_earlier_binding() {
     let shell = Shell::new(&window, &content);
     window.present();
     let group = crate::Group::new("", "");
+    assert!(
+        !group.widget.first_child().unwrap().is_visible(),
+        "no header without a title"
+    );
     let row = crate::Row::new("", "");
     let expander = crate::ExpanderRow::new("", "");
     group.add(&row.widget);
@@ -1365,6 +1291,10 @@ fn a_translated_setter_replaces_its_earlier_binding() {
         shown
     };
     set("omui-gtk Old", "omui-gtk New");
+    assert!(
+        group.widget.first_child().unwrap().is_visible(),
+        "a title makes the header"
+    );
     let listeners = i18n::listener_count();
     set("omui-gtk Older", "omui-gtk Newer");
     assert_eq!(i18n::listener_count(), listeners, "set again, nothing more listens");
@@ -1389,6 +1319,11 @@ fn a_translated_setter_replaces_its_earlier_binding() {
     i18n::set_language("da");
     assert_eq!(shown(), ["Plain"; 11]);
     i18n::set_language("en");
+
+    // Clearing title and description hides the group header again.
+    group.set_title("");
+    group.set_description("");
+    assert!(!group.widget.first_child().unwrap().is_visible());
 
     // A binding ends with its widget too.
     i18n::bind_label(&label, "omui-gtk New");

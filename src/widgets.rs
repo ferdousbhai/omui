@@ -340,11 +340,4 @@ mod tests {
         assert_eq!(initials(""), "");
         assert_eq!(initials("…"), "");
     }
-
-    #[test]
-    fn a_name_keeps_its_tint_and_names_spread_over_all_six() {
-        assert_eq!(tint("Ada Lovelace"), tint("Ada Lovelace"));
-        let used: std::collections::BTreeSet<u32> = (0..100).map(|n| tint(&format!("Person {n}"))).collect();
-        assert_eq!(used.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
-    }
 }

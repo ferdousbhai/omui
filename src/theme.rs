@@ -368,6 +368,7 @@ struct Palette {
     colors: RefCell<Colors>,
     monitors: RefCell<Vec<gio::FileMonitor>>,
     pending: RefCell<Option<glib::SourceId>>,
+    debounce: Duration,
     changed: Box<dyn Fn(&Tokens)>,
 }
 
@@ -382,12 +383,17 @@ impl Drop for Palette {
 impl Palette {
     /// `changed` runs after a switch, and only when the tokens or the palette differ.
     fn follow(changed: impl Fn(&Tokens) + 'static) -> Rc<Self> {
+        Self::follow_with_debounce(DEBOUNCE, changed)
+    }
+
+    fn follow_with_debounce(debounce: Duration, changed: impl Fn(&Tokens) + 'static) -> Rc<Self> {
         let (tokens, colors) = read_omarchy().unwrap_or_else(fallback);
         let palette = Rc::new(Self {
             tokens: RefCell::new(tokens),
             colors: RefCell::new(colors),
             monitors: RefCell::new(Vec::new()),
             pending: RefCell::new(None),
+            debounce,
             changed: Box::new(changed),
         });
         palette.watch();
@@ -445,7 +451,7 @@ impl Palette {
             id.remove();
         }
         let weak = Rc::downgrade(self);
-        let id = glib::timeout_add_local_once(DEBOUNCE, move || {
+        let id = glib::timeout_add_local_once(self.debounce, move || {
             if let Some(palette) = weak.upgrade() {
                 palette.pending.take();
                 palette.reload();
@@ -845,9 +851,9 @@ mod tests {
 
     #[test]
     fn a_colour_is_read_quoted_bare_or_with_a_comment() {
-        let source = "accent = #7aa2f7\nbackground = #1a1b26 # night\nforeground = \"#a9b1d6\" # text\n\
+        let source = "# a comment\n\naccent = #7aa2f7\nbackground = #1a1b26 # night\nforeground = \"#a9b1d6\" # text\n\
                       red = '#f7768e'   # quoted the other way\ngreen = #00ff00#no space\nblue=#7AA2F7\n\
-                      mode = light # bare word\nempty = # nothing\n";
+                      mode = light # bare word\nempty = # nothing\nbroken\n= \"#000\"\nopen = \"#123\n";
         let values = parse_lines(source);
         assert_eq!(values.get("accent"), Some(&"#7aa2f7"), "a bare colour is not a comment");
         assert_eq!(values.get("background"), Some(&"#1a1b26"));
@@ -855,8 +861,10 @@ mod tests {
         assert_eq!(values.get("red"), Some(&"#f7768e"));
         assert_eq!(values.get("blue"), Some(&"#7AA2F7"));
         assert_eq!(values.get("mode"), Some(&"light"));
-        // A `#` with no colour after it is a comment, and a line with no value is no entry.
+        // A `#` with no colour after it, or a line without a key, value, or closing quote, is skipped.
         assert_eq!(values.get("empty"), None);
+        assert_eq!(values.get("open"), None);
+        assert_eq!(values.len(), 7);
         let tokens = Tokens::from_colors("bare", source).expect("bare colours make a palette");
         assert_eq!(
             (tokens.accent.as_str(), tokens.text.as_str(), tokens.danger.as_str()),
@@ -992,23 +1000,6 @@ mod tests {
         assert!(found > 30, "the stylesheet's corners were looked at");
     }
 
-    #[test]
-    fn lines_are_read_as_keys_and_values() {
-        let values = parse_lines(
-            "# a comment\n\naccent = \"#7aa2f7\"  # trailing\n  foreground='#a9b1d6'\nmode = dark # bare\n\
-             broken\n= \"#000\"\nopen = \"#123\ncolor0 = \"#1a1b26\"",
-        );
-        assert_eq!(values.get("accent"), Some(&"#7aa2f7"));
-        assert_eq!(values.get("foreground"), Some(&"#a9b1d6"));
-        assert_eq!(values.get("mode"), Some(&"dark"));
-        assert_eq!(values.get("color0"), Some(&"#1a1b26"));
-        assert_eq!(
-            values.len(),
-            4,
-            "a line without a key, a value or a closing quote is skipped"
-        );
-    }
-
     /// GTK draws nothing for a file it cannot find, and says so only on stderr.
     #[test]
     fn every_icon_the_stylesheet_names_is_bundled() {
@@ -1044,18 +1035,17 @@ mod tests {
         unsafe { std::env::set_var("HOME", &scratch) };
         let state = omarchy_state_dir();
         assert_eq!(state, scratch.join(".local/state/omarchy/current"));
-        write_theme(&state.join("theme"), "#101010");
-        std::fs::write(state.join("theme.name"), "night\n").unwrap();
 
         // glib's timeouts and file monitors report on the default context, which this test has to itself.
         let context = glib::MainContext::default();
+        let debounce = Duration::from_millis(40);
         let seen = Rc::new(RefCell::new(Vec::<String>::new()));
-        let palette = Palette::follow({
+        // Start with a fresh $HOME where `.local` does not exist yet: watch() falls back to monitoring $HOME.
+        let palette = Palette::follow_with_debounce(debounce, {
             let seen = seen.clone();
             move |tokens| seen.borrow_mut().push(format!("{} {}", tokens.name, tokens.background))
         });
-        assert_eq!(palette.tokens.borrow().background, "#101010");
-        assert_eq!(palette.colors.borrow().get("accent"), Some("#3366cc"));
+        assert_eq!(*palette.tokens.borrow(), Tokens::fallback());
         // Runs the loop until `changes` switches have been reported, or for `quiet` when none is expected.
         let settle = |changes: usize, quiet: Duration| {
             let deadline = std::time::Instant::now()
@@ -1066,9 +1056,14 @@ mod tests {
                 };
             while std::time::Instant::now() < deadline && (seen.borrow().len() < changes || changes == 0) {
                 context.iteration(false);
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(1));
             }
         };
+        write_theme(&state.join("theme"), "#101010");
+        std::fs::write(state.join("theme.name"), "night\n").unwrap();
+        settle(1, Duration::ZERO);
+        assert_eq!(palette.tokens.borrow().background, "#101010");
+        assert_eq!(palette.colors.borrow().get("accent"), Some("#3366cc"));
         let swap = |background: &str, name: &str| {
             write_theme(&state.join("next"), background);
             std::fs::rename(state.join("theme"), state.join("previous")).unwrap();
@@ -1078,31 +1073,31 @@ mod tests {
         };
 
         swap("#f0f0f0", "day");
-        settle(1, Duration::ZERO);
-        assert_eq!(*seen.borrow(), ["day #f0f0f0"]);
+        settle(2, Duration::ZERO);
+        assert_eq!(seen.borrow().last().unwrap(), "day #f0f0f0");
         assert!(palette.tokens.borrow().light);
 
         // And again: after a switch the monitors are re-armed, so the next one is seen too.
         swap("#202020", "dusk");
-        settle(2, Duration::ZERO);
+        settle(3, Duration::ZERO);
         assert_eq!(seen.borrow().last().unwrap(), "dusk #202020");
 
         // Mid-switch the theme is gone: the palette stays.
         std::fs::rename(state.join("theme"), state.join("previous")).unwrap();
-        settle(0, DEBOUNCE * 4);
-        assert_eq!(seen.borrow().len(), 2);
+        settle(0, debounce * 3);
+        assert_eq!(seen.borrow().len(), 3);
         assert_eq!(palette.tokens.borrow().background, "#202020");
 
         // No Omarchy state at all: the fallback palette.
         std::fs::remove_dir_all(scratch.join(".local/state/omarchy")).unwrap();
-        settle(3, Duration::ZERO);
+        settle(4, Duration::ZERO);
         assert_eq!(*palette.tokens.borrow(), Tokens::fallback());
         assert_eq!(palette.colors.borrow().get("orange"), Some("#ff9e64"));
 
         // A theme that says it is light with a file beside its colours, as some of Omarchy's do.
         write_theme(&state.join("theme"), "#404040");
         std::fs::write(state.join("theme/light.mode"), "").unwrap();
-        settle(4, Duration::ZERO);
+        settle(5, Duration::ZERO);
         assert!(palette.tokens.borrow().light, "a dark grey that the theme calls light");
         std::fs::remove_dir_all(&scratch).unwrap();
     }

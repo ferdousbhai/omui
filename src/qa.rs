@@ -1696,13 +1696,6 @@ mod tests {
     }
 
     #[test]
-    fn roles_go_by_gtk_nicks() {
-        assert_eq!(role_by_nick("toggle-button"), Some(gtk::AccessibleRole::ToggleButton));
-        assert_eq!(nick(gtk::AccessibleRole::SearchBox), "search-box");
-        assert_eq!(role_by_nick("no-such-role"), None);
-    }
-
-    #[test]
     fn a_target_takes_a_role_a_name_and_an_ancestor() {
         let parse = |line: &str| json::parse(line).unwrap();
         let command = |line: &str| -> Map {

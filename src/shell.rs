@@ -200,6 +200,18 @@ impl Shell {
         crate::dialog::over(&self.overlay)
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_timer(&self, text: &str) -> bool {
+        self.shown.borrow().iter().any(|shown| {
+            shown.timer.is_some()
+                && shown
+                    .widget
+                    .first_child()
+                    .and_downcast::<gtk::Label>()
+                    .is_some_and(|label| label.label() == text)
+        })
+    }
+
     /// Takes `toast` off the screen, or out of the wait, and runs what follows its going. A toast already gone is
     /// left alone.
     fn dismiss(self: &Rc<Self>, toast: &gtk::Box) {

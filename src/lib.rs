@@ -243,7 +243,7 @@ mod background_tests {
                 let done = done.clone();
                 background(
                     || {
-                        std::thread::sleep(Duration::from_millis(300));
+                        std::thread::sleep(Duration::from_millis(30));
                         42
                     },
                     move |result| done.set(Some(result)),
@@ -251,7 +251,7 @@ mod background_tests {
                 // A hold of the app's own, for work it started another way, dropped a while after.
                 let hold = hold();
                 let held = held.clone();
-                glib::timeout_add_local_once(Duration::from_millis(600), move || {
+                glib::timeout_add_local_once(Duration::from_millis(60), move || {
                     held.set(Some(hold.0.is_some()));
                     drop(hold);
                 });
@@ -265,7 +265,7 @@ mod background_tests {
             "the work was let finish, and its result delivered"
         );
         assert_eq!(held.take(), Some(true), "and so was what the app held on for");
-        assert!(started.elapsed() >= Duration::from_millis(600));
+        assert!(started.elapsed() >= Duration::from_millis(55));
         // Without an application there is nothing to hold, and work runs all the same.
         drop(application);
         assert!(hold().0.is_none());
