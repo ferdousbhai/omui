@@ -13,14 +13,13 @@ repository = "https://github.com/ferdousbhai/omui"
 dev = []
 # Scripted QA (`OMUI_QA=1`, dev/qa.sh): commands on stdin, answers on `OMUI_QA_FD`. Off by default, so a release build
 # carries none of it.
-qa = ["dev", "dep:serde_json"]
+qa = ["dev"]
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
 # The one dependency beyond gtk4, from the same gtk-rs release: GTK names an application's Wayland windows by its
 # dotted GApplication id, and only this crate's `WaylandToplevel` can name them by the app's short name instead.
 gdk-wayland = { package = "gdk4-wayland", version = "0.11" }
-serde_json = { version = "1", optional = true }
 
 [build-dependencies]
 glib-build-tools = "0.22"

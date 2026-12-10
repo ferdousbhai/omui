@@ -643,7 +643,7 @@ on stdout or stderr itself never mixes with them: `{"do": …, "ok": true, …}`
 without `quit` (or a `close` the app ends on), and a panic ends it at once with 101. Any GLib warning or critical fails
 the command it came in (`logged`), even one logged as the windows close. Only GTK's missing-bus complaints and the
 connected-display timing warnings (below) are let pass. `omui::application` and `omui::application_opening` start it, so
-an app needs nothing but the feature, which a release build leaves off: it brings `serde_json`. It runs on a broadway
+an app needs nothing but the feature, which a release build leaves off. It runs on a broadway
 display alone, and exits with 2 on any other.
 
 An app that builds its own `gtk::Application` starts it itself, before `run`, with what `omui::application` does:

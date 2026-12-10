@@ -9,6 +9,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     fs::File,
     io::{BufRead, Read, Write},
     net::TcpStream,
@@ -23,7 +24,10 @@ use gtk::{
     glib::{self, translate::*},
     prelude::*,
 };
-use serde_json::{Map, Value, json};
+
+use crate::json::{self, Value};
+
+type Map = BTreeMap<String, Value>;
 
 /// The warnings and criticals GLib has logged and no answer has reported yet.
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -235,11 +239,12 @@ fn start(app: &gtk::Application) {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let command = serde_json::from_str::<Value>(line).map_err(|e| format!("not a JSON line: {e}"));
+            let command = json::parse(line).map_err(|e| format!("not a JSON line: {e}"));
             let verb = command
                 .as_ref()
                 .ok()
-                .and_then(|c| c["do"].as_str())
+                .and_then(|c| c.get("do"))
+                .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
             if verb == "quit" {
@@ -248,7 +253,10 @@ fn start(app: &gtk::Application) {
             // Each command finds the window as it is drawn, laid out after the last, as a person would.
             let result = match (painted(&qa.window, || ()).await, command) {
                 (Err(e), _) | (_, Err(e)) => Err(e),
-                (_, Ok(Value::Object(command))) => qa.run(&verb, &command).await,
+                (_, Ok(Value::Object(members))) => {
+                    let command: Map = members.into_iter().collect();
+                    qa.run(&verb, &command).await
+                }
                 (_, Ok(_)) => Err("a command is a JSON object".to_owned()),
             };
             failed = !answer(&verb, result);
@@ -326,7 +334,7 @@ fn answer(verb: &str, result: Answer) -> bool {
     // Set before any answer; a reader that has gone cannot be told anything: the exit status still says how it went.
     if let Some(out) = ANSWERS.get() {
         let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = writeln!(out, "{}", Value::Object(line)).and_then(|()| out.flush());
+        let _ = writeln!(out, "{}", Value::from(line)).and_then(|()| out.flush());
     }
     ok
 }
@@ -341,10 +349,15 @@ struct Qa {
     watched: RefCell<Vec<(glib::WeakRef<gtk::Widget>, gtk::EventControllerLegacy)>>,
 }
 
-type Answer = Result<Map<String, Value>, String>;
+type Answer = Result<Map, String>;
+
+fn obj(entries: [(&str, Value); 2]) -> Value {
+    let map: Map = entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+    Value::from(map)
+}
 
 impl Qa {
-    async fn run(&self, verb: &str, command: &Map<String, Value>) -> Answer {
+    async fn run(&self, verb: &str, command: &Map) -> Answer {
         let timeout = command
             .get("timeout_ms")
             .and_then(Value::as_u64)
@@ -499,7 +512,7 @@ impl Qa {
                 for root in self.roots() {
                     walk(root.upcast_ref(), &mut |widget| {
                         if widget.is_mapped() && target.matches(widget) && !names(widget).is_empty() {
-                            found.push(json!({"role": role(widget), "name": name(widget)}));
+                            found.push(obj([("role", role(widget).into()), ("name", name(widget).into())]));
                         }
                     });
                 }
@@ -591,7 +604,7 @@ impl Qa {
     }
 
     /// Waits until each key of `command` other than the target's has the value `query` or `state` would answer.
-    async fn wait(&self, target: Option<&Target>, command: &Map<String, Value>, timeout: Duration) -> Answer {
+    async fn wait(&self, target: Option<&Target>, command: &Map, timeout: Duration) -> Answer {
         let expected: Vec<_> = command
             .iter()
             .filter(|(key, _)| !["do", "role", "name", "in", "timeout_ms"].contains(&key.as_str()))
@@ -628,7 +641,7 @@ impl Qa {
                 return Ok(now);
             }
             if start.elapsed() > timeout {
-                return Err(format!("still {} after {} ms", Value::Object(now), timeout.as_millis()));
+                return Err(format!("still {} after {} ms", Value::from(now), timeout.as_millis()));
             }
             glib::timeout_future(Duration::from_millis(20)).await;
         }
@@ -636,7 +649,7 @@ impl Qa {
 
     /// The app's window's size, and of all the windows the dialog on top, the toasts showing, and what has the
     /// keyboard.
-    fn state(&self) -> Map<String, Value> {
+    fn state(&self) -> Map {
         let (mut dialog, mut toasts) = (Value::Null, Vec::new());
         for root in self.roots().iter().rev() {
             walk(root.upcast_ref(), &mut |widget| {
@@ -660,11 +673,14 @@ impl Qa {
             focus = part.parent();
         }
         let focus = match focus {
-            Some(widget) => json!({"role": role(&widget), "name": name(&widget)}),
+            Some(widget) => obj([("role", role(&widget).into()), ("name", name(&widget).into())]),
             None => Value::Null,
         };
         Map::from_iter([
-            ("size".to_owned(), json!([self.window.width(), self.window.height()])),
+            (
+                "size".to_owned(),
+                Value::Array(vec![self.window.width().into(), self.window.height().into()]),
+            ),
             ("dialog".to_owned(), dialog),
             ("toasts".to_owned(), toasts.into()),
             ("focus".to_owned(), focus),
@@ -888,16 +904,19 @@ struct Target {
 }
 
 impl Target {
-    fn parse(command: &Map<String, Value>) -> Result<Option<Target>, String> {
+    fn parse(command: &Map) -> Result<Option<Target>, String> {
         let role = match command.get("role").and_then(Value::as_str) {
             Some(nick) => Some(role_by_nick(nick).ok_or_else(|| format!("no such role: {nick}"))?),
             None => None,
         };
         let name = command.get("name").and_then(Value::as_str).map(str::to_owned);
         let within = match command.get("in") {
-            Some(Value::Object(within)) => Some(Box::new(
-                Target::parse(within)?.ok_or("`in` names a role, a name or both")?,
-            )),
+            Some(Value::Object(within)) => {
+                let within: Map = within.iter().cloned().collect();
+                Some(Box::new(
+                    Target::parse(&within)?.ok_or("`in` names a role, a name or both")?,
+                ))
+            }
             Some(_) => return Err("`in` is an object: {\"role\": …, \"name\": …}".to_owned()),
             None => None,
         };
@@ -1137,7 +1156,7 @@ fn describe(widget: &gtk::Widget) -> String {
 }
 
 /// What `query` answers for `widget`.
-fn properties(widget: &gtk::Widget) -> Map<String, Value> {
+fn properties(widget: &gtk::Widget) -> Map {
     let focused = RootExt::focus(&widget.root().expect("found under a window"))
         .is_some_and(|focus| &focus == widget || focus.is_ancestor(widget));
     let text: Option<String> = if let Some(editable) = widget.dynamic_cast_ref::<gtk::Editable>() {
@@ -1250,10 +1269,18 @@ fn meets(now: &Value, asked: &Value) -> bool {
                 .iter()
                 .all(|(key, bound)| (key == "min" || key == "max") && bound.is_number())
     });
-    match (bounds, now.as_f64()) {
-        (Some(range), Some(now)) => {
-            range.get("min").and_then(Value::as_f64).is_none_or(|min| now >= min)
-                && range.get("max").and_then(Value::as_f64).is_none_or(|max| now <= max)
+    match (bounds, now, asked) {
+        (Some(_), Value::Number(now), _) => {
+            asked.get("min").and_then(Value::as_f64).is_none_or(|min| *now >= min)
+                && asked.get("max").and_then(Value::as_f64).is_none_or(|max| *now <= max)
+        }
+        (_, Value::Object(now_members), Value::Object(asked_members)) => {
+            let a: BTreeMap<&str, &Value> = now_members.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let b: BTreeMap<&str, &Value> = asked_members.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|bv| meets(v, bv)))
+        }
+        (_, Value::Array(now_items), Value::Array(asked_items)) => {
+            now_items.len() == asked_items.len() && now_items.iter().zip(asked_items).all(|(a, b)| meets(a, b))
         }
         _ => now == asked,
     }
@@ -1527,7 +1554,13 @@ mod tests {
 
     #[test]
     fn a_target_takes_a_role_a_name_and_an_ancestor() {
-        let command = |line: &str| serde_json::from_str::<Map<String, Value>>(line).unwrap();
+        let parse = |line: &str| json::parse(line).unwrap();
+        let command = |line: &str| -> Map {
+            match parse(line) {
+                Value::Object(members) => members.into_iter().collect(),
+                _ => panic!("not an object"),
+            }
+        };
         let target = Target::parse(&command(
             r#"{"do":"click","role":"button","name":"Rename","in":{"role":"dialog"}}"#,
         ))
@@ -1543,11 +1576,18 @@ mod tests {
         );
         assert!(Target::parse(&command(r#"{"do":"click","role":"buton"}"#)).is_err());
         // `wait`: the same value, or a number within a range
-        assert!(meets(&json!(36), &json!(36)) && !meets(&json!(36), &json!(30)));
-        assert!(meets(&json!(36), &json!({"min": 30})) && !meets(&json!(36), &json!({"min": 40})));
-        assert!(meets(&json!(36), &json!({"min": 30, "max": 36})) && !meets(&json!(36), &json!({"max": 35})));
-        assert!(!meets(&json!("36"), &json!({"min": 30})) && !meets(&json!(36), &json!({"least": 30})));
-        assert!(meets(&json!({"role": "button"}), &json!({"role": "button"})));
+        assert!(meets(&parse("36"), &parse("36")) && !meets(&parse("36"), &parse("30")));
+        assert!(meets(&parse("36"), &parse(r#"{"min": 30}"#)) && !meets(&parse("36"), &parse(r#"{"min": 40}"#)));
+        assert!(
+            meets(&parse("36"), &parse(r#"{"min": 30, "max": 36}"#)) && !meets(&parse("36"), &parse(r#"{"max": 35}"#))
+        );
+        assert!(
+            !meets(&parse(r#""36""#), &parse(r#"{"min": 30}"#)) && !meets(&parse("36"), &parse(r#"{"least": 30}"#))
+        );
+        assert!(meets(
+            &parse(r#"{"name": "Save", "role": "button"}"#),
+            &parse(r#"{"role": "button", "name": "Save"}"#)
+        ));
     }
 
     /// A script's relative path is its neighbour's when there is one, and otherwise read as it always was, from the
