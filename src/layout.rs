@@ -286,7 +286,7 @@ mod imp {
             content: &gtk::Widget,
             width: i32,
             rtl: bool,
-        ) -> Vec<(gtk::Widget, i32, i32)> {
+        ) -> [Option<(gtk::Widget, i32, i32)>; 2] {
             let whole = |pane: &gtk::Widget| (pane.clone(), 0, width.max(minimum_width(pane)));
             // Child visibility is the split's own switch, which `should_layout` does not look at.
             let on_screen = |pane: &gtk::Widget| in_use(pane) && pane.is_child_visible();
@@ -296,14 +296,20 @@ mod imp {
                     let rest = (width - beside).max(minimum_width(content));
                     if rtl {
                         let edge = width - beside;
-                        vec![(sidebar.clone(), edge, beside), (content.clone(), edge - rest, rest)]
+                        [
+                            Some((sidebar.clone(), edge, beside)),
+                            Some((content.clone(), edge - rest, rest)),
+                        ]
                     } else {
-                        vec![(sidebar.clone(), 0, beside), (content.clone(), beside, rest)]
+                        [
+                            Some((sidebar.clone(), 0, beside)),
+                            Some((content.clone(), beside, rest)),
+                        ]
                     }
                 }
-                (true, false) => vec![whole(sidebar)],
-                (false, true) => vec![whole(content)],
-                (false, false) => Vec::new(),
+                (true, false) => [Some(whole(sidebar)), None],
+                (false, true) => [Some(whole(content)), None],
+                (false, false) => [None, None],
             }
         }
 
@@ -342,7 +348,7 @@ mod imp {
                 // `allocate`.
                 let mut tallest = (0, 0);
                 let width = if for_size < 0 { widget.width() } else { for_size };
-                for (pane, _, pane_width) in self.places(&sidebar, &content, width, false) {
+                for (pane, _, pane_width) in self.places(&sidebar, &content, width, false).into_iter().flatten() {
                     let minimum = pane.measure(orientation, -1).0;
                     let natural = pane.measure(orientation, if for_size < 0 { -1 } else { pane_width }).1;
                     tallest = (tallest.0.max(minimum), tallest.1.max(natural.max(minimum)));
@@ -377,10 +383,15 @@ mod imp {
                 // Centred on the edge between the panes, over both; off the split while one pane is on screen. The
                 // edge is where the pane on the right starts.
                 let divider_width = minimum_width(&divider);
-                let edge = if places.len() == 2 {
-                    places[usize::from(!rtl)].1
-                } else {
-                    -divider_width
+                let edge = match &places {
+                    [Some((_, first_x, _)), Some((_, second_x, _))] => {
+                        if rtl {
+                            *first_x
+                        } else {
+                            *second_x
+                        }
+                    }
+                    _ => -divider_width,
                 };
                 divider.measure(gtk::Orientation::Vertical, divider_width);
                 place(&divider, edge - divider_width / 2, divider_width, height, baseline);
@@ -396,7 +407,7 @@ mod imp {
                     ]);
                 }
             }
-            for (pane, x, pane_width) in places {
+            for (pane, x, pane_width) in places.into_iter().flatten() {
                 // Never less than the pane needs at its width, for what does not fit to be cut off at the bottom
                 // rather than drawn over itself.
                 let least = pane.measure(gtk::Orientation::Vertical, pane_width).0;
@@ -1044,19 +1055,20 @@ pub fn tabs(stack: &gtk::Stack) -> gtk::Box {
     fill(&pages);
     pages.connect_items_changed(move |pages, _, _, _| fill(pages));
     stack.connect_visible_child_notify({
-        let bar = bar.downgrade();
+        let (bar, pages) = (bar.downgrade(), pages.downgrade());
         move |stack| {
-            let (Some(bar), Some(shown)) = (bar.upgrade(), stack.visible_child()) else {
+            let (Some(bar), Some(pages), Some(shown)) = (bar.upgrade(), pages.upgrade(), stack.visible_child()) else {
                 return;
             };
             // The tabs are in the pages' order.
             let mut tab = bar.first_child();
-            for page in stack.pages().iter::<gtk::StackPage>().flatten() {
+            for page in pages.iter::<gtk::StackPage>().flatten() {
                 let Some(widget) = tab else { break };
                 if page.child() == shown
                     && let Some(button) = widget.downcast_ref::<gtk::ToggleButton>()
                 {
                     button.set_active(true);
+                    break;
                 }
                 tab = widget.next_sibling();
             }

@@ -62,12 +62,7 @@ pub fn application(
     app_css: &'static str,
     open: impl Fn(&gtk::Application) + 'static,
 ) -> gtk::Application {
-    let app = build(id, name, title, app_css, gio::ApplicationFlags::empty());
-    app.connect_activate(move |app| match app.active_window() {
-        Some(window) => window.present(),
-        None => open(app),
-    });
-    app
+    build(id, name, title, app_css, gio::ApplicationFlags::empty(), open)
 }
 
 /// [`application`] for an app that is also handed files or URIs to open (GApplication's `HANDLES_OPEN`): a mail app
@@ -96,17 +91,20 @@ pub fn application_opening(
     open: impl Fn(&gtk::Application) + 'static,
     open_files: impl Fn(&gtk::Application, &[gio::File]) + 'static,
 ) -> gtk::Application {
-    let app = build(id, name, title, app_css, gio::ApplicationFlags::HANDLES_OPEN);
-    app.connect_activate(move |app| match app.active_window() {
-        Some(window) => window.present(),
-        None => open(app),
-    });
+    let app = build(id, name, title, app_css, gio::ApplicationFlags::HANDLES_OPEN, open);
     app.connect_open(move |app, files, _hint| open_files(app, files));
     app
 }
 
-/// What [`application`] and [`application_opening`] share: the application with `flags`, without its handlers.
-fn build(id: &str, name: &str, title: &str, app_css: &'static str, flags: gio::ApplicationFlags) -> gtk::Application {
+/// What [`application`] and [`application_opening`] share: the application with `flags` and its `activate` handler.
+fn build(
+    id: &str,
+    name: &str,
+    title: &str,
+    app_css: &'static str,
+    flags: gio::ApplicationFlags,
+    open: impl Fn(&gtk::Application) + 'static,
+) -> gtk::Application {
     // GTK_THEME loads that theme whatever the settings say, so the empty theme `Theme::install` pins would not hold
     // (Strata drops it the same way). GTK reads it once it starts, in `run`.
     // SAFETY: the caller is at the start of `main`, before any thread that could be reading the environment.
@@ -127,6 +125,10 @@ fn build(id: &str, name: &str, title: &str, app_css: &'static str, flags: gio::A
         }
         // After GTK has started: the language decides which way the windows read.
         Translator::install();
+    });
+    app.connect_activate(move |app| match app.active_window() {
+        Some(window) => window.present(),
+        None => open(app),
     });
     app
 }

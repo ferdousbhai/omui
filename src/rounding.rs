@@ -158,6 +158,14 @@ impl Drop for Rounding {
 /// `hyprctl -j getoption decoration:rounding`, whose answer is `{"option": …, "int": 4, "set": true}`. None when it
 /// cannot be run, fails, does not answer in time, or says something else.
 async fn query(hyprctl: &Path) -> Option<i32> {
+    struct KillOnDrop(Option<gio::Subprocess>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(process) = self.0.take() {
+                process.force_exit();
+            }
+        }
+    }
     let arguments = [
         hyprctl.as_os_str(),
         "-j".as_ref(),
@@ -165,11 +173,12 @@ async fn query(hyprctl: &Path) -> Option<i32> {
         "decoration:rounding".as_ref(),
     ];
     let flags = gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE;
-    let process = gio::Subprocess::newv(&arguments, flags).ok()?;
+    let mut guard = KillOnDrop(Some(gio::Subprocess::newv(&arguments, flags).ok()?));
+    let process = guard.0.as_ref()?.clone();
     let Ok(answer) = glib::future_with_timeout(QUERY_TIMEOUT, process.communicate_utf8_future(None)).await else {
-        process.force_exit();
         return None;
     };
+    guard.0 = None;
     let (output, _) = answer.ok()?;
     if !process.is_successful() {
         return None;

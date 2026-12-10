@@ -223,6 +223,16 @@ impl Shell {
     }
 }
 
+impl Drop for Shell {
+    fn drop(&mut self) {
+        for shown in self.shown.get_mut().drain(..) {
+            if let Some(timer) = shown.timer {
+                timer.remove();
+            }
+        }
+    }
+}
+
 /// Registers a hidden title bar, for a window whose header bars sit inside its content (a split view with one per
 /// pane). GTK then treats the window as client-decorated and adds no title bar of its own.
 pub fn claim_titlebar(window: &impl IsA<gtk::Window>) {

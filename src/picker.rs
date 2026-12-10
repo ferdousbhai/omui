@@ -247,6 +247,8 @@ struct Pending {
     token: String,
     /// The request's object, once it is known or predicted.
     path: Option<String>,
+    /// Whether `path` was confirmed by the portal's reply (as opposed to predicted from `token`).
+    confirmed: bool,
     /// Responses heard for an object that is not known to be this request's, until the portal has said where the
     /// request is.
     early: Vec<(String, Picked)>,
@@ -303,6 +305,8 @@ impl PortalFilePicker {
 
     /// Closes the dialog that is open, if one is: its `done` runs with [`PickError::Cancelled`].
     pub fn cancel(&self) {
+        // Invalidates any request still waiting for the session bus, so it does not open a dialog after cancel().
+        self.inner.generation.set(self.inner.generation.get() + 1);
         self.inner.finish(None, Err(PickError::Cancelled), true);
     }
 
@@ -395,7 +399,7 @@ impl Portal {
     ) {
         // The portal names the request's object after the caller and this token, so the response can be listened
         // for before the request is made.
-        let token = format!("omui_{}", glib::random_int());
+        let token = format!("omui_{generation}_{}", glib::random_int());
         let predicted = connection.unique_name().map(|name| {
             let sender = name.trim_start_matches(':').replace('.', "_");
             format!("{PORTAL_PATH}/request/{sender}/{token}")
@@ -430,7 +434,15 @@ impl Portal {
             Some("/org/freedesktop/DBus"),
             Some(PORTAL),
             gio::DBusSignalFlags::NONE,
-            move |_| lost(&weak, generation),
+            move |signal| {
+                // NameOwnerChanged is (name, old_owner, new_owner). Only a portal that owned the name and left (or
+                // was replaced) lost a dialog; an empty old_owner is the portal starting up on first call.
+                let had_owner = signal.parameters.n_children() >= 2
+                    && signal.parameters.child_value(1).str().is_some_and(|s| !s.is_empty());
+                if had_owner {
+                    lost(&weak, generation);
+                }
+            },
         );
         // So does the bus itself going. The connection may be used from any thread, so its handler must be one that
         // could run on any; this one hands on to the main loop, where the picker lives, and only there looks at
@@ -445,6 +457,7 @@ impl Portal {
             connection: connection.clone(),
             token: token.clone(),
             path: predicted,
+            confirmed: false,
             early: Vec::new(),
             done: Some(done),
             _response: response,
@@ -476,7 +489,17 @@ impl Portal {
                 // A portal that did not answer in time, is not installed, or refused.
                 Err(error) => portal.finish(Some(generation), Err(PickError::from_glib(&error)), false),
                 Ok(reply) => {
-                    let Some(actual) = reply.child_value(0).str().map(str::to_owned) else {
+                    let Some(actual) = (reply.n_children() >= 1)
+                        .then(|| reply.child_value(0).str().map(str::to_owned))
+                        .flatten()
+                    else {
+                        portal.finish(
+                            Some(generation),
+                            Err(PickError::Refused(PickDetail::new(
+                                "the portal returned no request path",
+                            ))),
+                            false,
+                        );
                         return;
                     };
                     // Old portals put the request elsewhere than the token predicts: the response is the one
@@ -488,6 +511,7 @@ impl Portal {
                         };
                         let early = std::mem::take(&mut pending.early);
                         pending.path = Some(actual.clone());
+                        pending.confirmed = true;
                         early.into_iter().find(|(path, _)| *path == actual)
                     };
                     if let Some((_, answer)) = heard {
@@ -506,8 +530,12 @@ impl Portal {
             let Some(pending) = pending.as_mut().filter(|pending| pending.generation == generation) else {
                 return;
             };
-            let ours = pending.path.as_deref() == Some(&path) || path.ends_with(&format!("/{}", pending.token));
-            if !ours {
+            let ours = pending.path.as_deref() == Some(path.as_str())
+                || (!pending.confirmed
+                    && path
+                        .strip_suffix(&pending.token)
+                        .is_some_and(|prefix| prefix.ends_with('/')));
+            if !ours && !pending.confirmed {
                 pending.early.push((path, answer.clone()));
             }
             ours
@@ -733,13 +761,38 @@ mod tests {
         connection
     }
 
+    /// Isolated bus configuration without `<standard_session_servicedirs/>`, so tests never auto-activate host
+    /// desktop portals (e.g. `/usr/lib/xdg-desktop-portal`) when testing missing-portal failures.
+    const TEST_BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <auth>EXTERNAL</auth>
+  <listen>unix:tmpdir=/tmp</listen>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#;
+
     impl TestPortal {
         fn start(dir: &std::path::Path) -> Self {
             let socket = dir.join("bus");
+            let config = dir.join("bus.conf");
+            std::fs::write(&config, TEST_BUS_CONFIG).unwrap();
             let address = format!("unix:path={}", socket.display());
             // The tool is part of what the tests need: without it this fails, and does not pass by skipping.
             let daemon = Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--nopidfile", "--address", &address])
+                .args([
+                    "--config-file",
+                    config.to_str().unwrap(),
+                    "--nofork",
+                    "--nopidfile",
+                    "--address",
+                    &address,
+                ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()

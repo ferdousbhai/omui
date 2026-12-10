@@ -166,9 +166,11 @@ struct State {
     table: Table,
     /// Omarchy's registry of languages (`$OMARCHY_PATH/default/i18n/locales.json`), when there is one.
     registry: Option<PathBuf>,
-    /// The system locale Omarchy formats this language with (`da_DK.UTF-8`), when it is known.
-    locale: Option<String>,
+    /// The opened C library locale for this language, kept across calls so `newlocale` runs once per switch.
+    locale: Option<libc_locale::Locale>,
     numbers: Numbers,
+    time_short_format: String,
+    day_month_format: String,
     rtl: bool,
 }
 
@@ -178,6 +180,7 @@ static STATE: LazyLock<RwLock<State>> = LazyLock::new(|| {
         .register("en", OMUI_ENGLISH)
         .expect("omui's own catalog is a JSON object");
     let table = catalogs.table("en");
+    let (time_short_format, day_month_format) = derived_formats(None);
     RwLock::new(State {
         language: "en".to_owned(),
         catalogs,
@@ -185,9 +188,29 @@ static STATE: LazyLock<RwLock<State>> = LazyLock::new(|| {
         registry: None,
         locale: None,
         numbers: Numbers::english(),
+        time_short_format,
+        day_month_format,
         rtl: false,
     })
 });
+
+fn derived_formats(locale: Option<&libc_locale::Locale>) -> (String, String) {
+    let process;
+    let effective = match locale {
+        Some(locale) => Some(locale),
+        None => {
+            process = libc_locale::Locale::open("");
+            process.as_ref()
+        }
+    };
+    let time_short = effective
+        .and_then(libc_locale::Locale::time_format)
+        .map_or_else(|| "%H:%M".to_owned(), |format| without_seconds(&format));
+    let day_month = effective
+        .and_then(libc_locale::Locale::date_formats)
+        .map_or_else(|| "%-e %B".to_owned(), |(long, short)| day_month_format(&long, &short));
+    (time_short, day_month)
+}
 
 /// Translating also happens on worker threads (an error built where it occurred), while a switch replaces the table
 /// on the main one. A thread that panicked holding the lock has left the table whole: it is swapped in one step.
@@ -204,10 +227,7 @@ fn change(f: impl FnOnce(&mut State)) {
 /// `main`, `en.json` among them: English carries the plural forms of its counted strings. A catalog that is not
 /// JSON is reported on stderr and left out; [`CatalogCheck`] is what catches it before a release.
 pub fn register(code: &str, catalog_json: &str) {
-    change(|state| match state.catalogs.register(code, catalog_json) {
-        Ok(()) => state.table = state.catalogs.table(&state.language),
-        Err(error) => glib::g_warning!("omui", "the {code} catalog is left out: {error}"),
-    });
+    register_all(&[(code, catalog_json)]);
 }
 
 /// A made-up catalog for `code`, for QA (`language` with `made_up`): every English string registered so far, the
@@ -239,9 +259,23 @@ pub(crate) fn register_made_up(code: &str) {
 
 /// [`register`] for each `(code, catalog)`: `register_all(&[("en", include_str!("i18n/en.json")), …])`.
 pub fn register_all(catalogs: &[(&str, &str)]) {
-    for (code, catalog) in catalogs {
-        register(code, catalog);
-    }
+    change(|state| {
+        let base = state.language.split('-').next().unwrap_or(&state.language).to_owned();
+        let mut affects_active = false;
+        for (code, catalog) in catalogs {
+            match state.catalogs.register(code, catalog) {
+                Ok(()) => {
+                    if *code == "en" || *code == state.language || *code == base {
+                        affects_active = true;
+                    }
+                }
+                Err(error) => glib::g_warning!("omui", "the {code} catalog is left out: {error}"),
+            }
+        }
+        if affects_active {
+            state.table = state.catalogs.table(&state.language);
+        }
+    });
 }
 
 /// The language in use, as Omarchy's code: `en` until [`Translator`] or [`set_language`] says otherwise.
@@ -378,10 +412,11 @@ fn placeholders(text: &str) -> Vec<String> {
             if name.is_empty() {
                 found.push(next.to_string());
                 next += 1;
+                rest = &rest[end + 1..];
             } else if name == "n" || name.parse::<usize>().is_ok() {
                 found.push(name.to_owned());
+                rest = &rest[end + 1..];
             }
-            rest = &rest[end + 1..];
         }
     }
     found.sort();
@@ -488,13 +523,14 @@ impl State {
         let said = |name: &str| entry.as_ref()?.get(name)?.as_str().map(str::to_owned);
         let base = language.split('-').next().unwrap_or(language);
         self.rtl = said("direction").map_or_else(|| RTL.contains(&base), |direction| direction == "rtl");
-        self.locale = said("locale").or_else(|| (base == "en").then(|| "en_US.UTF-8".to_owned()));
+        let locale_name = said("locale").or_else(|| (base == "en").then(|| "en_US.UTF-8".to_owned()));
+        self.locale = locale_name.as_deref().and_then(libc_locale::Locale::open);
         // The system's own idea of the language's separators; failing that the registry's decimal mark with no
         // grouping, which no language misreads; and English as English writes it.
         self.numbers = self
             .locale
-            .as_deref()
-            .and_then(libc_locale::numbers)
+            .as_ref()
+            .and_then(libc_locale::Locale::numbers)
             .or_else(|| {
                 (base != "en").then(|| Numbers {
                     decimal: said("decimal").unwrap_or_else(|| ".".to_owned()),
@@ -502,6 +538,7 @@ impl State {
                 })
             })
             .unwrap_or_else(Numbers::english);
+        (self.time_short_format, self.day_month_format) = derived_formats(self.locale.as_ref());
     }
 }
 
@@ -759,9 +796,15 @@ pub(crate) fn unbind_slot(widget: &gtk::Widget, slot: &str) {
 
 /// Runs a binding's write, marked as the binding's own so that the `notify` it sets off does not end it.
 fn write(set: &dyn Fn()) {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = WRITING.try_with(|writing| writing.set(writing.get().saturating_sub(1)));
+        }
+    }
     let _ = WRITING.try_with(|writing| writing.set(writing.get() + 1));
+    let _guard = Guard;
     set();
-    let _ = WRITING.try_with(|writing| writing.set(writing.get() - 1));
 }
 
 /// How many listeners of the language there are: what a test counts to see that a setter replaces its binding.
@@ -778,7 +821,7 @@ const DEBOUNCE: Duration = Duration::from_millis(100);
 /// writes it. It needs a main loop but no display.
 pub struct Translator {
     file: PathBuf,
-    monitors: RefCell<Vec<gio::FileMonitor>>,
+    monitor: RefCell<Option<gio::FileMonitor>>,
     pending: RefCell<Option<glib::SourceId>>,
 }
 
@@ -818,7 +861,7 @@ impl Translator {
     pub fn follow(file: impl Into<PathBuf>) -> Rc<Translator> {
         let translator = Rc::new(Translator {
             file: file.into(),
-            monitors: RefCell::default(),
+            monitor: RefCell::default(),
             pending: RefCell::default(),
         });
         translator.reload();
@@ -845,26 +888,21 @@ impl Translator {
     /// is watched, not the file, and with it the nearest directory above that exists, to see the directory arrive;
     /// they are looked for again after every change.
     fn watch(self: &Rc<Self>) {
-        let mut dirs: Vec<PathBuf> = Vec::new();
         let parent = self.file.parent().unwrap_or(Path::new("/"));
-        if let Some(existing) = parent.ancestors().find(|dir| dir.is_dir()) {
-            dirs.push(existing.to_owned());
-        }
-        let mut monitors = Vec::new();
-        for dir in dirs {
-            let file = gio::File::for_path(&dir);
-            let Ok(monitor) = file.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) else {
-                continue;
-            };
+        let monitor = parent.ancestors().find(|dir| dir.is_dir()).and_then(|dir| {
+            let file = gio::File::for_path(dir);
+            let monitor = file
+                .monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
+                .ok()?;
             let weak = Rc::downgrade(self);
             monitor.connect_changed(move |_, _, _, _| {
                 if let Some(translator) = weak.upgrade() {
                     translator.schedule();
                 }
             });
-            monitors.push(monitor);
-        }
-        self.monitors.replace(monitors);
+            Some(monitor)
+        });
+        self.monitor.replace(monitor);
     }
 
     fn schedule(self: &Rc<Self>) {
@@ -897,8 +935,8 @@ impl Drop for Translator {
 /// Where that locale is missing the digits are not grouped at all, rather than grouped as another language would.
 /// Digits are always in threes (India's lakh grouping is not followed) and always Western, as Omarchy's own are.
 pub fn format_int(value: i64) -> String {
-    let numbers = state().numbers.clone();
-    let mut text = group_digits(&value.unsigned_abs().to_string(), &numbers.group);
+    let state = state();
+    let mut text = group_digits(&value.unsigned_abs().to_string(), &state.numbers.group);
     if value < 0 {
         text.insert(0, '-');
     }
@@ -908,16 +946,16 @@ pub fn format_int(value: i64) -> String {
 /// A number with `decimals` digits after the decimal mark, as the language writes it: `1,234.50` in English,
 /// `1.234,50` in Danish. The limits are [`format_int`]'s.
 pub fn format_number(value: f64, decimals: usize) -> String {
-    let numbers = state().numbers.clone();
     let plain = format!("{:.*}", decimals, value.abs());
     let (whole, fraction) = plain.split_once('.').unwrap_or((&plain, ""));
     if !whole.bytes().all(|b| b.is_ascii_digit()) {
         // Not a number, or infinite: as Rust writes it.
         return format!("{value}");
     }
-    let mut text = group_digits(whole, &numbers.group);
+    let state = state();
+    let mut text = group_digits(whole, &state.numbers.group);
     if !fraction.is_empty() {
-        text.push_str(&numbers.decimal);
+        text.push_str(&state.numbers.decimal);
         text.push_str(fraction);
     }
     // Nothing that rounds to zero is negative.
@@ -946,9 +984,14 @@ fn group_digits(digits: &str, separator: &str) -> String {
 /// after a switch made while the app runs is the language from before. On a system that is not Linux the app's own
 /// locale is always the one used.
 pub fn format_datetime(when: &glib::DateTime, format: &str) -> String {
-    let locale = state().locale.clone();
-    locale
-        .and_then(|locale| libc_locale::format(&locale, when, format))
+    format_with(&state(), when, format)
+}
+
+fn format_with(state: &State, when: &glib::DateTime, format: &str) -> String {
+    state
+        .locale
+        .as_ref()
+        .and_then(|locale| locale.format(when, format))
         .or_else(|| when.format(format).ok().map(Into::into))
         .unwrap_or_default()
 }
@@ -970,13 +1013,8 @@ pub fn format_time(when: &glib::DateTime) -> String {
 /// [`format_datetime`]'s: where the language's locale is missing it is the app's own, and on a system that is not
 /// Linux it is always 24 hours.
 pub fn format_time_short(when: &glib::DateTime) -> String {
-    let locale = state().locale.clone();
-    let format = locale
-        .and_then(|locale| libc_locale::time_format(&locale))
-        // The locale the app was started in, as `format_datetime` falls back to.
-        .or_else(|| libc_locale::time_format(""))
-        .map_or_else(|| "%H:%M".to_owned(), |format| without_seconds(&format));
-    format_datetime(when, &format)
+    let state = state();
+    format_with(&state, when, &state.time_short_format)
 }
 
 /// A day of the year with no year, the month by name, as the language writes it beside the day: `March 14` in
@@ -988,13 +1026,8 @@ pub fn format_time_short(when: &glib::DateTime) -> String {
 /// Polish). A locale that has no such date gives the order of its short date, with nothing around the day. The limits
 /// are [`format_datetime`]'s: where the language's locale is missing it is the app's own.
 pub fn format_day_month(when: &glib::DateTime) -> String {
-    let locale = state().locale.clone();
-    let formats = locale
-        .and_then(|locale| libc_locale::date_formats(&locale))
-        // The locale the app was started in, as `format_datetime` falls back to.
-        .or_else(|| libc_locale::date_formats(""));
-    let format = formats.map_or_else(|| "%-e %B".to_owned(), |(long, short)| day_month_format(&long, &short));
-    format_datetime(when, &format)
+    let state = state();
+    format_with(&state, when, &state.day_month_format)
 }
 
 /// One piece of a `strftime` format: a conversion (`%e`, `%-d`, `%OB`) or the text between them.
@@ -1141,11 +1174,16 @@ mod libc_locale {
     const DATE_FMT: c_int = 0x2006C;
 
     /// A locale of the C library's, freed when dropped.
-    struct Locale(*mut c_void);
+    pub struct Locale(*mut c_void);
+
+    // SAFETY: POSIX `locale_t` is immutable once created and safe to pass concurrently to `strftime_l` and
+    // `nl_langinfo_l`. It is only freed when replaced under `STATE`'s write lock.
+    unsafe impl Send for Locale {}
+    unsafe impl Sync for Locale {}
 
     impl Locale {
-        /// None when the system has not generated the locale.
-        fn open(name: &str) -> Option<Self> {
+        /// None when the system has not generated the locale. An empty `name` opens the process's environment locale.
+        pub fn open(name: &str) -> Option<Self> {
             let name = CString::new(name).ok()?;
             // SAFETY: the name is a C string that outlives the call, and a null base asks for a new locale.
             let locale = unsafe { newlocale(MASK, name.as_ptr(), std::ptr::null_mut()) };
@@ -1155,8 +1193,62 @@ mod libc_locale {
 
         fn info(&self, item: c_int) -> String {
             // SAFETY: the locale is open; the answer is a C string the locale owns until it is freed, copied here.
-            let text = unsafe { CStr::from_ptr(nl_langinfo_l(item, self.0)) };
-            text.to_string_lossy().into_owned()
+            let ptr = unsafe { nl_langinfo_l(item, self.0) };
+            if ptr.is_null() {
+                return String::new();
+            }
+            unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+        }
+
+        pub fn numbers(&self) -> Option<Numbers> {
+            let decimal = self.info(RADIXCHAR);
+            Some(Numbers {
+                decimal: if decimal.is_empty() { ".".to_owned() } else { decimal },
+                group: self.info(THOUSEP),
+            })
+        }
+
+        /// The locale's time format (`%X`'s), with a `%r` in it written out as the locale's own 12-hour time.
+        pub fn time_format(&self) -> Option<String> {
+            let format = self.info(T_FMT);
+            let twelve_hours = self.info(T_FMT_AMPM);
+            let format = if twelve_hours.is_empty() {
+                format
+            } else {
+                format.replace("%r", &twelve_hours)
+            };
+            (!format.is_empty()).then_some(format)
+        }
+
+        /// The locale's long date (`date_fmt`, what `date` prints) and its short one (`%x`'s).
+        pub fn date_formats(&self) -> Option<(String, String)> {
+            let short = self.info(D_FMT);
+            (!short.is_empty()).then(|| (self.info(DATE_FMT), short))
+        }
+
+        pub fn format(&self, when: &glib::DateTime, format: &str) -> Option<String> {
+            let format = CString::new(format).ok()?;
+            let zone = CString::new(when.timezone_abbreviation().as_str()).ok()?;
+            let time = Tm {
+                sec: when.second(),
+                min: when.minute(),
+                hour: when.hour(),
+                mday: when.day_of_month(),
+                mon: when.month() - 1,
+                year: when.year() - 1900,
+                // glib counts Monday as 1 and Sunday as 7; C counts Sunday as 0.
+                wday: when.day_of_week() % 7,
+                yday: when.day_of_year() - 1,
+                isdst: c_int::from(when.is_daylight_savings()),
+                gmtoff: (when.utc_offset().as_seconds()) as c_long,
+                zone: zone.as_ptr(),
+            };
+            let mut text = [0u8; 512];
+            // SAFETY: the buffer is as long as the size given, the format and the zone are C strings that outlive the
+            // call, and the locale is open. What is written is NUL-terminated and `written` bytes long.
+            let written = unsafe { strftime_l(text.as_mut_ptr().cast(), text.len(), format.as_ptr(), &time, self.0) };
+            // Nothing written is a format that came to nothing, or to more than the buffer: the caller falls back.
+            (written > 0).then(|| String::from_utf8_lossy(&text[..written]).into_owned())
         }
     }
 
@@ -1166,63 +1258,6 @@ mod libc_locale {
             unsafe { freelocale(self.0) };
         }
     }
-
-    pub fn numbers(locale: &str) -> Option<Numbers> {
-        let locale = Locale::open(locale)?;
-        let decimal = locale.info(RADIXCHAR);
-        Some(Numbers {
-            decimal: if decimal.is_empty() { ".".to_owned() } else { decimal },
-            group: locale.info(THOUSEP),
-        })
-    }
-
-    /// The locale's time format (`%X`'s), with a `%r` in it written out as the locale's own 12-hour time. An empty
-    /// `locale` is the one the app was started in, by its environment.
-    pub fn time_format(locale: &str) -> Option<String> {
-        let locale = Locale::open(locale)?;
-        let format = locale.info(T_FMT);
-        let twelve_hours = locale.info(T_FMT_AMPM);
-        let format = if twelve_hours.is_empty() {
-            format
-        } else {
-            format.replace("%r", &twelve_hours)
-        };
-        (!format.is_empty()).then_some(format)
-    }
-
-    /// The locale's long date (`date_fmt`, what `date` prints) and its short one (`%x`'s). An empty `locale` is the
-    /// one the app was started in.
-    pub fn date_formats(locale: &str) -> Option<(String, String)> {
-        let locale = Locale::open(locale)?;
-        let short = locale.info(D_FMT);
-        (!short.is_empty()).then(|| (locale.info(DATE_FMT), short))
-    }
-
-    pub fn format(locale: &str, when: &glib::DateTime, format: &str) -> Option<String> {
-        let locale = Locale::open(locale)?;
-        let format = CString::new(format).ok()?;
-        let zone = CString::new(when.timezone_abbreviation().as_str()).ok()?;
-        let time = Tm {
-            sec: when.second(),
-            min: when.minute(),
-            hour: when.hour(),
-            mday: when.day_of_month(),
-            mon: when.month() - 1,
-            year: when.year() - 1900,
-            // glib counts Monday as 1 and Sunday as 7; C counts Sunday as 0.
-            wday: when.day_of_week() % 7,
-            yday: when.day_of_year() - 1,
-            isdst: c_int::from(when.is_daylight_savings()),
-            gmtoff: (when.utc_offset().as_seconds()) as c_long,
-            zone: zone.as_ptr(),
-        };
-        let mut text = [0u8; 512];
-        // SAFETY: the buffer is as long as the size given, the format and the zone are C strings that outlive the
-        // call, and the locale is open. What is written is NUL-terminated and `written` bytes long.
-        let written = unsafe { strftime_l(text.as_mut_ptr().cast(), text.len(), format.as_ptr(), &time, locale.0) };
-        // Nothing written is a format that came to nothing, or to more than the buffer: the caller falls back.
-        (written > 0).then(|| String::from_utf8_lossy(&text[..written]).into_owned())
-    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1231,20 +1266,28 @@ mod libc_locale {
 
     use super::Numbers;
 
-    pub fn numbers(_locale: &str) -> Option<Numbers> {
-        None
-    }
+    pub struct Locale;
 
-    pub fn time_format(_locale: &str) -> Option<String> {
-        None
-    }
+    impl Locale {
+        pub fn open(_name: &str) -> Option<Self> {
+            None
+        }
 
-    pub fn date_formats(_locale: &str) -> Option<(String, String)> {
-        None
-    }
+        pub fn numbers(&self) -> Option<Numbers> {
+            None
+        }
 
-    pub fn format(_locale: &str, _when: &glib::DateTime, _format: &str) -> Option<String> {
-        None
+        pub fn time_format(&self) -> Option<String> {
+            None
+        }
+
+        pub fn date_formats(&self) -> Option<(String, String)> {
+            None
+        }
+
+        pub fn format(&self, _when: &glib::DateTime, _format: &str) -> Option<String> {
+            None
+        }
     }
 }
 
@@ -1593,7 +1636,10 @@ mod tests {
         assert_eq!(format_time_short(&when), "14:05");
         assert_eq!(format_time(&when), "14:05:09");
         set_language("en");
-        if libc_locale::time_format("en_US.UTF-8").is_some() {
+        if libc_locale::Locale::open("en_US.UTF-8")
+            .and_then(|locale| locale.time_format())
+            .is_some()
+        {
             assert_eq!(format_time_short(&when), "02:05 PM");
             assert_eq!(format_time(&when), "02:05:09 PM");
         }
@@ -1635,7 +1681,10 @@ mod tests {
         .unwrap();
         set_locale_registry(Some(registry));
         let when = glib::DateTime::from_utc(2026, 3, 4, 14, 5, 9.0).unwrap();
-        if libc_locale::date_formats("en_US.UTF-8").is_some() {
+        if libc_locale::Locale::open("en_US.UTF-8")
+            .and_then(|locale| locale.date_formats())
+            .is_some()
+        {
             set_language("en");
             assert_eq!(format_day_month(&when), "March 4", "not padded, and no year");
         }

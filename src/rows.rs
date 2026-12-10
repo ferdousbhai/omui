@@ -101,7 +101,9 @@ impl Group {
     fn show_title(&self, title: &str) {
         self.title.set_label(title);
         self.title.set_visible(!title.is_empty());
-        if !title.is_empty() {
+        if title.is_empty() {
+            self.widget.reset_relation(gtk::AccessibleRelation::LabelledBy);
+        } else {
             self.widget
                 .update_relation(&[gtk::accessible::Relation::LabelledBy(&[self.title.upcast_ref()])]);
         }
@@ -264,9 +266,7 @@ impl Row {
     }
 
     fn show_title(&self, title: &str) {
-        self.title.set_label(title);
-        self.title.set_visible(!title.is_empty());
-        self.widget.update_property(&[gtk::accessible::Property::Label(title)]);
+        show_row_title(&self.widget, &self.title, title);
     }
 
     /// Ends what [`Row::set_subtitle_translated`] began, as [`Row::set_title`] does.
@@ -276,56 +276,37 @@ impl Row {
     }
 
     fn show_subtitle(&self, subtitle: &str) {
-        self.subtitle.set_label(subtitle);
-        self.subtitle.set_visible(!subtitle.is_empty());
-        self.widget
-            .update_property(&[gtk::accessible::Property::Description(subtitle)]);
+        show_row_subtitle(&self.widget, &self.subtitle, subtitle);
     }
 
     /// Makes `text`, translated, the title, now and after each switch of language, for as long as the row lives.
     /// `text` is the English, a string literal as [`crate::tr`]'s is. A later call replaces this one, and
     /// [`Row::set_title`] ends it.
     pub fn set_title_translated(&self, text: &str) {
-        let row = self.weak();
-        translated(self.widget.upcast_ref(), "title", text, move |title| {
-            if let Some(row) = row() {
-                row.show_title(title);
-            }
-        });
+        self.bind_title(text);
     }
 
     /// [`Row::set_title_translated`] for the subtitle.
     pub fn set_subtitle_translated(&self, text: &str) {
-        let row = self.weak();
-        translated(self.widget.upcast_ref(), "subtitle", text, move |subtitle| {
-            if let Some(row) = row() {
-                row.show_subtitle(subtitle);
+        self.bind_subtitle(text);
+    }
+
+    fn bind_title(&self, text: &str) {
+        let (widget, label) = (self.widget.downgrade(), self.title.downgrade());
+        translated(self.widget.upcast_ref(), "title", text, move |title| {
+            if let (Some(widget), Some(label)) = (widget.upgrade(), label.upgrade()) {
+                show_row_title(&widget, &label, title);
             }
         });
     }
 
-    /// The row again from its widgets, while they live, as [`Group`] has it.
-    fn weak(&self) -> impl Fn() -> Option<Row> + 'static {
-        let (widget, prefixes, text) = (
-            self.widget.downgrade(),
-            self.prefixes.downgrade(),
-            self.text.downgrade(),
-        );
-        let (title, subtitle, suffixes) = (
-            self.title.downgrade(),
-            self.subtitle.downgrade(),
-            self.suffixes.downgrade(),
-        );
-        move || {
-            Some(Row {
-                widget: widget.upgrade()?,
-                prefixes: prefixes.upgrade()?,
-                text: text.upgrade()?,
-                title: title.upgrade()?,
-                subtitle: subtitle.upgrade()?,
-                suffixes: suffixes.upgrade()?,
-            })
-        }
+    fn bind_subtitle(&self, text: &str) {
+        let (widget, label) = (self.widget.downgrade(), self.subtitle.downgrade());
+        translated(self.widget.upcast_ref(), "subtitle", text, move |subtitle| {
+            if let (Some(widget), Some(label)) = (widget.upgrade(), label.upgrade()) {
+                show_row_subtitle(&widget, &label, subtitle);
+            }
+        });
     }
 
     /// Lets the subtitle be selected and copied: an address, a fingerprint.
@@ -459,14 +440,16 @@ fn arrows() -> gtk::EventControllerKey {
         }
         let mut rows = Vec::new();
         rows_under(&within, &mut rows);
-        let at = rows.iter().position(|other| *other == row).unwrap_or(0);
-        let mut onward: Box<dyn Iterator<Item = &gtk::Widget>> = if down {
-            Box::new(rows[(at + 1).min(rows.len())..].iter())
-        } else {
-            Box::new(rows[..at].iter().rev())
+        let Some(at) = rows.iter().position(|other| *other == row) else {
+            return glib::Propagation::Proceed;
         };
         // The row, or the control it carries. A disabled row takes neither, and is passed by.
-        onward.any(|row| row.grab_focus() || row.child_focus(gtk::DirectionType::TabForward));
+        let take = |row: &gtk::Widget| row.grab_focus() || row.child_focus(gtk::DirectionType::TabForward);
+        if down {
+            rows[at + 1..].iter().any(take);
+        } else {
+            rows[..at].iter().rev().any(take);
+        }
         glib::Propagation::Stop
     });
     keys
@@ -509,26 +492,24 @@ pub fn password_row(title: &str) -> (Row, gtk::PasswordEntry) {
         peek.set_tooltip_text(Some(&says));
         peek.update_property(&[gtk::accessible::Property::Label(&says)]);
     };
+    // A password entry keeps its text in a `gtk::Text`, which is what hides it.
+    let secret = |entry: &glib::WeakRef<gtk::PasswordEntry>| {
+        entry
+            .upgrade()
+            .and_then(|entry| entry.delegate())
+            .and_downcast::<gtk::Text>()
+    };
     crate::i18n::bind(&peek, {
         let entry = entry.downgrade();
         move |peek| {
-            let text = entry
-                .upgrade()
-                .and_then(|entry| entry.delegate())
-                .and_downcast::<gtk::Text>();
-            name(peek, text.is_some_and(|text| gtk::Text::is_visible(&text)));
+            name(peek, secret(&entry).is_some_and(|text| gtk::Text::is_visible(&text)));
         }
     });
     peek.set_valign(gtk::Align::Center);
     peek.connect_clicked({
         let entry = entry.downgrade();
         move |peek| {
-            // A password entry keeps its text in a `gtk::Text`, which is what hides it.
-            let text = entry
-                .upgrade()
-                .and_then(|entry| entry.delegate())
-                .and_downcast::<gtk::Text>();
-            let Some(text) = text else { return };
+            let Some(text) = secret(&entry) else { return };
             // On a `gtk::Text` this is whether its characters are shown, not the widget.
             let shown = !gtk::Text::is_visible(&text);
             text.set_visibility(shown);
@@ -641,23 +622,25 @@ impl ExpanderRow {
     /// [`Row::set_title_translated`], for the header: the binding is the header row's, so that
     /// [`ExpanderRow::set_title`] ends it as [`Row::set_title`] does.
     pub fn set_title_translated(&self, text: &str) {
-        let header = self.header.weak();
-        translated(self.header.widget.upcast_ref(), "title", text, move |title| {
-            if let Some(header) = header() {
-                header.show_title(title);
-            }
-        });
+        self.header.bind_title(text);
     }
 
     /// [`Row::set_subtitle_translated`], for the header.
     pub fn set_subtitle_translated(&self, text: &str) {
-        let header = self.header.weak();
-        translated(self.header.widget.upcast_ref(), "subtitle", text, move |subtitle| {
-            if let Some(header) = header() {
-                header.show_subtitle(subtitle);
-            }
-        });
+        self.header.bind_subtitle(text);
     }
+}
+
+fn show_row_title(widget: &gtk::ListBoxRow, label: &gtk::Label, title: &str) {
+    label.set_label(title);
+    label.set_visible(!title.is_empty());
+    widget.update_property(&[gtk::accessible::Property::Label(title)]);
+}
+
+fn show_row_subtitle(widget: &gtk::ListBoxRow, label: &gtk::Label, subtitle: &str) {
+    label.set_label(subtitle);
+    label.set_visible(!subtitle.is_empty());
+    widget.update_property(&[gtk::accessible::Property::Description(subtitle)]);
 }
 
 /// Runs `set` with `text` translated, now and after each switch of language, for as long as `anchor` lives, as the

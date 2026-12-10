@@ -13,6 +13,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
+    fmt::Write as _,
     path::PathBuf,
     rc::Rc,
     time::Duration,
@@ -74,13 +75,16 @@ impl Tokens {
     /// Unlike Strata's, the colours that are drawn as text are kept readable on the background: several light themes
     /// have a soft foreground and pastel status colours, and their darker background takes the rest.
     pub fn from_colors(name: &str, colors_toml: &str) -> Option<Tokens> {
-        let values = parse_lines(colors_toml);
+        Self::from_values(name, &parse_lines(colors_toml))
+    }
+
+    fn from_values(name: &str, values: &HashMap<&str, &str>) -> Option<Tokens> {
         let get = |key: &str| values.get(key).copied().and_then(canonical);
         let source_background = get("background")?;
         let text = get("foreground")?;
         let accent = get("accent")?;
         let background = get("dark_background").unwrap_or_else(|| source_background.clone());
-        let light = mode(&values).unwrap_or_else(|| luminance(&source_background) > 0.45);
+        let light = mode(values).unwrap_or_else(|| luminance(&source_background) > 0.45);
         // A theme without its own green or yellow gets a fixed hue pulled a quarter of the way to its text colour, so
         // the two sit in the palette instead of on top of it.
         let toned = |hue: &str| blend(hue, &text, 0.25);
@@ -135,20 +139,20 @@ fn on_color(color: &str) -> &'static str {
     if luminance(color) > 0.179 { "#000000" } else { "#ffffff" }
 }
 
-/// The names every theme answers to in [`Colors`], whatever its file has: Omarchy's own keys.
-const STANDARD: [&str; 12] = [
-    "accent",
-    "background",
-    "foreground",
-    "selection",
-    "muted",
-    "red",
-    "green",
-    "yellow",
-    "orange",
-    "blue",
-    "magenta",
-    "cyan",
+/// The names every theme answers to in [`Colors`], with the fallback palette's colour for each: Omarchy's own keys.
+const STANDARD_COLORS: [(&str, &str); 12] = [
+    ("accent", "#ffd60a"),
+    ("background", "#0e0e10"),
+    ("foreground", "#e6e6e9"),
+    ("selection", "#3a3a40"),
+    ("muted", "#5c5c66"),
+    ("red", "#f7768e"),
+    ("green", "#9ece6a"),
+    ("yellow", "#e0af68"),
+    ("orange", "#ff9e64"),
+    ("blue", "#7aa2f7"),
+    ("magenta", "#bb9af7"),
+    ("cyan", "#7dcfff"),
 ];
 
 /// Older and hand-made themes name some colours differently. Each key takes the first of its other names the theme
@@ -184,10 +188,14 @@ pub struct Colors {
 impl Colors {
     /// The colours of an Omarchy `colors.toml`. A value that is not a hex colour (`mode`) is left out.
     pub fn parse(colors_toml: &str) -> Colors {
-        let values = parse_lines(colors_toml)
-            .into_iter()
+        Self::from_values(&parse_lines(colors_toml))
+    }
+
+    fn from_values(parsed: &HashMap<&str, &str>) -> Colors {
+        let values = parsed
+            .iter()
             .filter(|(key, _)| !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-            .filter_map(|(key, value)| Some((key.to_owned(), canonical(value)?)))
+            .filter_map(|(key, value)| Some(((*key).to_owned(), canonical(value)?)))
             .collect();
         Colors { values }
     }
@@ -209,7 +217,12 @@ impl Colors {
     /// Every colour by name, sorted: the theme's keys and the standard names.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         let mut names: Vec<&str> = self.values.keys().map(String::as_str).collect();
-        names.extend(STANDARD.iter().filter(|name| !self.values.contains_key(**name)));
+        names.extend(
+            STANDARD_COLORS
+                .iter()
+                .map(|(name, _)| *name)
+                .filter(|name| !self.values.contains_key(*name)),
+        );
         names.sort_unstable();
         names.into_iter().filter_map(|name| Some((name, self.get(name)?)))
     }
@@ -217,11 +230,9 @@ impl Colors {
 
 /// The fallback palette's colour for a standard name.
 fn standard_fallback(key: &str) -> Option<&'static str> {
-    // The bundled palette writes each colour as `key = "#rrggbb"`, so the value is in it as it is.
-    STANDARD
-        .contains(&key)
-        .then(|| parse_lines(FALLBACK).get(key).copied())
-        .flatten()
+    STANDARD_COLORS
+        .iter()
+        .find_map(|&(name, color)| (name == key).then_some(color))
 }
 
 /// The `key = value` lines of an Omarchy `colors.toml`, which is all that file holds: no tables, no escapes. Reading
@@ -330,17 +341,22 @@ fn read_omarchy() -> Option<(Tokens, Colors)> {
     let state = omarchy_state_dir();
     let name = std::fs::read_to_string(state.join("theme.name")).unwrap_or_else(|_| "omarchy".into());
     let colors = std::fs::read_to_string(state.join("theme/colors.toml")).ok()?;
-    let mut tokens = Tokens::from_colors(name.trim(), &colors)?;
+    let values = parse_lines(&colors);
+    let mut tokens = Tokens::from_values(name.trim(), &values)?;
     // A theme that does not say which it is in its colours says it with a file beside them, as Omarchy reads it.
-    if mode(&parse_lines(&colors)).is_none() && state.join("theme/light.mode").exists() {
+    if mode(&values).is_none() && state.join("theme/light.mode").exists() {
         tokens.light = true;
     }
-    Some((tokens, Colors::parse(&colors)))
+    Some((tokens, Colors::from_values(&values)))
 }
 
 /// The palette of a desktop without Omarchy, its tokens and its colours by name.
 fn fallback() -> (Tokens, Colors) {
-    (Tokens::fallback(), Colors::parse(FALLBACK))
+    let values = parse_lines(FALLBACK);
+    (
+        Tokens::from_values("fallback", &values).expect("the bundled palette parses"),
+        Colors::from_values(&values),
+    )
 }
 
 /// Strata waits 75 ms; a theme switch here is several renames and a rewrite of theme.name.
@@ -353,6 +369,14 @@ struct Palette {
     monitors: RefCell<Vec<gio::FileMonitor>>,
     pending: RefCell<Option<glib::SourceId>>,
     changed: Box<dyn Fn(&Tokens)>,
+}
+
+impl Drop for Palette {
+    fn drop(&mut self) {
+        if let Some(id) = self.pending.take() {
+            id.remove();
+        }
+    }
 }
 
 impl Palette {
@@ -385,12 +409,20 @@ impl Palette {
 
     /// Omarchy replaces the theme directory by `mv` and rewrites theme.name on a switch. Watched: the directory the
     /// theme path resolves to (its identity, not the stable spelling), the state directory, and its parents below the
-    /// home directory, so a state directory that appears later is seen too.
+    /// home directory (or the home directory itself when none of them exist yet), so a state directory that appears
+    /// later is seen too.
     fn watch(self: &Rc<Self>) {
         let state = omarchy_state_dir();
         let home = home();
         let mut dirs: Vec<PathBuf> = std::fs::canonicalize(state.join("theme")).ok().into_iter().collect();
-        dirs.extend(state.ancestors().take_while(|p| *p != home).map(PathBuf::from));
+        for dir in state.ancestors().take_while(|p| *p != home) {
+            if dir.is_dir() && !dirs.iter().any(|seen| seen == dir) {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+        if dirs.is_empty() && home.is_dir() {
+            dirs.push(home);
+        }
         let mut monitors = Vec::new();
         for dir in dirs.into_iter().filter(|d| d.is_dir()) {
             let file = gio::File::for_path(&dir);
@@ -450,7 +482,9 @@ type Listener = Rc<dyn Fn(&Tokens)>;
 
 /// The installed look of this process. [`crate::application`] installs it; the window reads it through [`Theme::get`].
 pub struct Theme {
+    display: gdk::Display,
     base: gtk::CssProvider,
+    applied_light: Cell<Option<bool>>,
     tokens_css: gtk::CssProvider,
     palette: Rc<Palette>,
     rounding: Rc<crate::Rounding>,
@@ -491,7 +525,9 @@ impl Theme {
         let theme = Rc::new_cyclic(|weak: &std::rc::Weak<Theme>| {
             let (palette, rounding) = (weak.clone(), weak.clone());
             Theme {
+                display: display.clone(),
                 base: gtk::CssProvider::new(),
+                applied_light: Cell::new(None),
                 tokens_css: gtk::CssProvider::new(),
                 palette: Palette::follow(move |_| {
                     if let Some(theme) = palette.upgrade() {
@@ -517,24 +553,25 @@ impl Theme {
         fixed("* { all: unset; }", RESET_PRIORITY);
         gtk::style_context_add_provider_for_display(display, &theme.base, BASE_PRIORITY);
         fixed(OMUI_CSS, OMUI_PRIORITY);
-        fixed(app_css, APP_PRIORITY);
-        gtk::style_context_add_provider_for_display(display, &theme.tokens_css, TOKEN_PRIORITY);
-        if let Some(settings) = gtk::Settings::default() {
-            // Values an application sets outrank the settings portal and settings.ini for the whole process. They are
-            // set even when they already match, because only application values survive a later portal update.
-            settings.set_gtk_theme_name(Some(EMPTY_GTK_THEME));
-            set_enum(&settings, "gtk-interface-contrast", "no-preference");
-            // Automatic rendering hints glyph outlines but not their metrics, which costs glyphs their top pixel row at
-            // some sizes (GNOME/gtk#8395).
-            set_enum(&settings, "gtk-font-rendering", "manual");
-            let weak = Rc::downgrade(&theme);
-            settings.connect_gtk_xft_dpi_notify(move |_| {
-                // the desktop's text size changed
-                if let Some(theme) = weak.upgrade() {
-                    theme.apply();
-                }
-            });
+        if !app_css.is_empty() {
+            fixed(app_css, APP_PRIORITY);
         }
+        gtk::style_context_add_provider_for_display(display, &theme.tokens_css, TOKEN_PRIORITY);
+        let settings = gtk::Settings::for_display(display);
+        // Values an application sets outrank the settings portal and settings.ini for the whole process. They are
+        // set even when they already match, because only application values survive a later portal update.
+        settings.set_gtk_theme_name(Some(EMPTY_GTK_THEME));
+        set_enum(&settings, "gtk-interface-contrast", "no-preference");
+        // Automatic rendering hints glyph outlines but not their metrics, which costs glyphs their top pixel row at
+        // some sizes (GNOME/gtk#8395).
+        set_enum(&settings, "gtk-font-rendering", "manual");
+        let weak = Rc::downgrade(&theme);
+        settings.connect_gtk_xft_dpi_notify(move |_| {
+            // the desktop's text size changed
+            if let Some(theme) = weak.upgrade() {
+                theme.apply();
+            }
+        });
         theme.apply();
         let _ = CURRENT.try_with(|current| current.replace(Some(theme.clone())));
         theme
@@ -620,27 +657,30 @@ impl Theme {
         let t = self.tokens();
         let root = Self::root_font_px();
         let scheme = if t.light { "light" } else { "dark" };
-        // The built-in theme's variant follows the palette, not the desktop. Before GTK 4.20 the variants are two
-        // files. Since then both names hold one sheet that chooses by media query, and a provider answers the query
-        // from its own properties, which nothing sets for a provider an application made.
-        set_enum(&self.base, "prefers-color-scheme", scheme);
-        set_enum(&self.base, "prefers-contrast", "no-preference");
-        self.base.load_from_string(&format!(
-            "@import url(\"resource:///org/gtk/libgtk/theme/Default/{}\");",
-            if t.light { "gtk.css" } else { "gtk-dark.css" }
-        ));
-        if let Some(settings) = gtk::Settings::default() {
-            // Whatever else asks GTK for the colour scheme gets the palette's too: the setting since GTK 4.20, the
-            // dark-theme flag before.
-            if settings.find_property("gtk-interface-color-scheme").is_some() {
-                set_enum(&settings, "gtk-interface-color-scheme", scheme);
+        // Reloading GTK's built-in stylesheet is only needed when the light/dark polarity changes.
+        if self.applied_light.replace(Some(t.light)) != Some(t.light) {
+            // The built-in theme's variant follows the palette, not the desktop. Before GTK 4.20 the variants are two
+            // files. Since then both names hold one sheet that chooses by media query, and a provider answers the query
+            // from its own properties, which nothing sets for a provider an application made.
+            set_enum(&self.base, "prefers-color-scheme", scheme);
+            set_enum(&self.base, "prefers-contrast", "no-preference");
+            self.base.load_from_string(if t.light {
+                "@import url(\"resource:///org/gtk/libgtk/theme/Default/gtk.css\");"
             } else {
-                // By name: the typed setter is deprecated in the bindings of an app built for GTK 4.20, which takes
-                // the branch above anyway.
-                settings.set_property("gtk-application-prefer-dark-theme", !t.light);
-            }
-            settings.set_gtk_font_name(Some(&format!("JetBrains Mono {root}px")));
+                "@import url(\"resource:///org/gtk/libgtk/theme/Default/gtk-dark.css\");"
+            });
         }
+        let settings = gtk::Settings::for_display(&self.display);
+        // Whatever else asks GTK for the colour scheme gets the palette's too: the setting since GTK 4.20, the
+        // dark-theme flag before.
+        if settings.find_property("gtk-interface-color-scheme").is_some() {
+            set_enum(&settings, "gtk-interface-color-scheme", scheme);
+        } else {
+            // By name: the typed setter is deprecated in the bindings of an app built for GTK 4.20, which takes
+            // the branch above anyway.
+            settings.set_property("gtk-application-prefer-dark-theme", !t.light);
+        }
+        settings.set_gtk_font_name(Some(&format!("JetBrains Mono {root}px")));
         let colors = [
             ("bg", &t.background),
             ("surface", &t.surface),
@@ -654,18 +694,19 @@ impl Theme {
             ("border", &t.border),
             ("dim_text", &t.dim_text),
         ];
-        let mut css: String = colors
-            .iter()
-            .map(|(name, value)| format!("@define-color om_{name} {value};\n"))
-            .collect();
-        css.push_str(&format!("@define-color om_accent_fg {};\n", t.accent_foreground()));
-        for (name, value) in self.palette.colors.borrow().iter() {
-            css.push_str(&format!("@define-color om_color_{name} {value};\n"));
+        let mut css = String::with_capacity(1024);
+        for (name, value) in colors {
+            let _ = writeln!(css, "@define-color om_{name} {value};");
         }
-        css.push_str(&radius_css(self.radius()));
-        css.push_str(&format!(
-            "window, popover, popover.background, tooltip {{ font-size: {root}px; }}\n"
-        ));
+        let _ = writeln!(css, "@define-color om_accent_fg {};", on_color(&t.accent));
+        for (name, value) in self.palette.colors.borrow().iter() {
+            let _ = writeln!(css, "@define-color om_color_{name} {value};");
+        }
+        write_radius_css(&mut css, self.radius());
+        let _ = writeln!(
+            css,
+            "window, popover, popover.background, tooltip {{ font-size: {root}px; }}"
+        );
         self.tokens_css.load_from_string(&css);
     }
 }
@@ -673,14 +714,22 @@ impl Theme {
 /// The corners, as CSS variables every node inherits from the top of its tree: a window, a popover's own, a
 /// tooltip's. Worked out here rather than with `calc()` in the stylesheet, where a radius less a border's width
 /// would go below nothing on a square desktop.
-fn radius_css(radius: i32) -> String {
+fn write_radius_css(out: &mut String, radius: i32) {
     let radius = radius.max(0);
-    format!(
-        ":root {{ --om-radius: {radius}px; --om-radius-inner: {}px; --om-radius-small: {}px; --om-radius-tiny: {}px; }}\n",
+    let _ = writeln!(
+        out,
+        ":root {{ --om-radius: {radius}px; --om-radius-inner: {}px; --om-radius-small: {}px; --om-radius-tiny: {}px; }}",
         (radius - 1).max(0),
         radius.min(4),
         radius.min(2),
-    )
+    );
+}
+
+#[cfg(test)]
+fn radius_css(radius: i32) -> String {
+    let mut out = String::new();
+    write_radius_css(&mut out, radius);
+    out
 }
 
 /// Sets an enum property by its nick, skipping properties this GTK lacks (Strata's helper).
@@ -846,7 +895,11 @@ mod tests {
             (None, None, None)
         );
         let names: Vec<&str> = colors.iter().map(|(name, _)| name).collect();
-        for name in STANDARD.iter().chain(&["bg", "color1", "color4", "color8", "teal"]) {
+        for name in STANDARD_COLORS
+            .iter()
+            .map(|(name, _)| name)
+            .chain(&["bg", "color1", "color4", "color8", "teal"])
+        {
             assert!(names.contains(name), "{name}");
         }
         assert!(names.is_sorted() && !names.contains(&"mode"));
@@ -870,8 +923,12 @@ mod tests {
             (fallback.get("blue"), fallback.get("selection"), fallback.get("orange")),
             (Some("#7aa2f7"), Some("#3a3a40"), Some("#ff9e64"))
         );
-        for name in STANDARD {
-            assert!(fallback.values.contains_key(name), "{name} is the fallback's own");
+        for (name, color) in STANDARD_COLORS {
+            assert_eq!(
+                fallback.values.get(name).map(String::as_str),
+                Some(color),
+                "{name} is the fallback's own"
+            );
         }
         assert_eq!(
             (tokens.accent.as_str(), tokens.background.as_str()),

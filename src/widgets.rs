@@ -139,7 +139,7 @@ pub fn avatar(size: i32, name: &str) -> gtk::Label {
     set_class(&avatar, "empty", initials.is_empty());
     // The letters grow with the circle, which CSS cannot tie to a widget's size.
     let attributes = gtk::pango::AttrList::new();
-    let letters = f64::from(size) * 0.4 * f64::from(gtk::pango::SCALE);
+    let letters = (f64::from(size) * 0.4 * f64::from(gtk::pango::SCALE)).max(1.0);
     attributes.insert(gtk::pango::AttrSize::new_size_absolute(letters as i32));
     avatar.set_attributes(Some(&attributes));
     avatar

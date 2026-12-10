@@ -103,8 +103,9 @@ struct Inner {
     frame_size: PreferredLayout,
     heading: Option<gtk::Label>,
     body: Option<gtk::Label>,
-    /// The close button of [`Dialog::set_close_button`], once asked for.
+    /// The close button of [`Dialog::set_close_button`], once asked for, and whether the app currently wants it.
     close_button: RefCell<Option<gtk::Button>>,
+    wants_close_button: Cell<bool>,
     title: RefCell<Option<String>>,
     /// Where the app's widget scrolls, and inside it the box that holds the widget.
     extra: gtk::ScrolledWindow,
@@ -207,6 +208,7 @@ impl Dialog {
                 heading,
                 body,
                 close_button: RefCell::new(None),
+                wants_close_button: Cell::new(false),
                 title: RefCell::new(None),
                 extra,
                 content,
@@ -456,25 +458,27 @@ impl Dialog {
     /// neither is as wide as its widget.
     pub fn set_content_size(&self, width: i32, height: i32) {
         self.inner.content_size.set_size(width, height);
-        if width >= 0 {
-            self.inner.frame_size.set_size(-1, -1);
-        }
+        let frame_width = if width >= 0 || (self.inner.heading.is_none() && self.inner.body.is_none()) {
+            -1
+        } else {
+            DIALOG_WIDTH
+        };
+        self.inner.frame_size.set_size(frame_width, -1);
     }
 
     /// Whether Escape, [`Dialog::close`] and the close button close the dialog. Off while work that must finish is
     /// running: then only a response or [`Dialog::force_close`] does, and the close button is hidden.
     pub fn set_can_close(&self, on: bool) {
         self.inner.can_close.set(on);
-        if let Some(button) = self.inner.close_button.borrow().as_ref() {
-            button.set_visible(on);
-        }
+        self.sync_close_button();
     }
 
     /// A close button at the end of the heading, as a preferences or an about dialog has (`adw::Dialog`): it closes
     /// as Escape does. For a dialog that has no responses, or none that only closes it.
     pub fn set_close_button(&self, on: bool) {
-        if let Some(button) = self.inner.close_button.borrow().as_ref() {
-            button.set_visible(on && self.inner.can_close.get());
+        self.inner.wants_close_button.set(on);
+        if self.inner.close_button.borrow().is_some() {
+            self.sync_close_button();
             return;
         }
         if !on {
@@ -486,7 +490,6 @@ impl Dialog {
         button.set_halign(gtk::Align::End);
         button.set_valign(gtk::Align::Start);
         button.set_hexpand(true);
-        button.set_visible(self.inner.can_close.get());
         let weak = self.downgrade();
         button.connect_clicked(move |_| {
             if let Some(dialog) = weak.upgrade() {
@@ -503,6 +506,20 @@ impl Dialog {
         line.append(&button);
         self.inner.card.prepend(&line);
         self.inner.close_button.replace(Some(button));
+        self.sync_close_button();
+    }
+
+    fn sync_close_button(&self) {
+        let Some(button) = self.inner.close_button.borrow().clone() else {
+            return;
+        };
+        let shown = self.inner.wants_close_button.get() && self.inner.can_close.get();
+        button.set_visible(shown);
+        if self.inner.heading.is_none()
+            && let Some(header) = button.parent()
+        {
+            header.set_visible(shown);
+        }
     }
 
     /// Runs `f` with the response's id after the dialog has closed, or while it stays open for one that does not
@@ -622,6 +639,11 @@ impl Dialog {
         self.inner.shown_on.set(0);
         self.inner.surface.set(None);
         self.inner.focus_before.set(None);
+        if let Some(mnemonics) = self.inner.mnemonics.take()
+            && let Some(window) = mnemonics.widget()
+        {
+            window.remove_controller(&mnemonics);
+        }
         self.leave(surface);
         self.emit(&self.close_response());
     }

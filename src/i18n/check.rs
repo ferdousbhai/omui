@@ -219,9 +219,14 @@ impl CatalogCheck {
             match (english.get(text), counted) {
                 (None, _) => problems.push(format!("missing from en.json: {text:?}")),
                 (Some(Value::Object(forms)), true) => {
-                    let categories: Vec<&str> = forms.iter().map(|(category, _)| category.as_str()).collect();
-                    let other = forms.iter().find(|(category, _)| category == "other");
-                    if categories != ["one", "other"] || other.and_then(|(_, form)| form.as_str()) != Some(text) {
+                    let form = |wanted: &str| {
+                        forms
+                            .iter()
+                            .find(|(category, _)| category == wanted)
+                            .and_then(|(_, form)| form.as_str())
+                            .filter(|form| !form.is_empty())
+                    };
+                    if forms.len() != 2 || form("one").is_none() || form("other") != Some(text.as_str()) {
                         problems.push(format!(
                             "en.json: counted, so needs its one form and itself as its other form: {text:?}"
                         ));
@@ -420,11 +425,14 @@ impl Source<'_> {
             b'\'' => {
                 // A character ends in a quote one or two places on; a lifetime has none.
                 if self.peek(1) == b'\\' {
-                    self.at += 2;
+                    // Advance past `\'` and the escaped byte (`'\''`, `'\\'`...) before looking for the closing `'`.
+                    self.at = (self.at + 3).min(self.code.len());
                     while !matches!(self.peek(0), b'\'' | b'\n' | 0) {
                         self.at += 1;
                     }
-                    self.at += 1;
+                    if self.peek(0) == b'\'' {
+                        self.at += 1;
+                    }
                 } else {
                     let width = match self.peek(1) {
                         0xf0.. => 4,
@@ -494,25 +502,23 @@ impl Source<'_> {
                         b'r' => '\r',
                         b'0' => '\0',
                         b'x' => {
-                            let digits =
-                                String::from_utf8_lossy(&self.code[self.at..(self.at + 2).min(self.code.len())])
-                                    .into_owned();
-                            self.at += 2;
+                            let end = (self.at + 2).min(self.code.len());
+                            let digits = String::from_utf8_lossy(self.code.get(self.at..end).unwrap_or_default());
+                            self.at = end;
                             u8::from_str_radix(&digits, 16).map_or('?', char::from)
                         }
                         b'u' => {
                             // \u{1F600}
-                            let end = self.code[self.at..].iter().position(|b| *b == b'}').unwrap_or(0);
-                            let digits =
-                                String::from_utf8_lossy(&self.code[(self.at + 1).min(self.at + end)..self.at + end])
-                                    .into_owned();
-                            self.at += end + 1;
+                            let rest = self.code.get(self.at..).unwrap_or_default();
+                            let end = rest.iter().position(|b| *b == b'}').unwrap_or(rest.len());
+                            let digits = String::from_utf8_lossy(&rest[1.min(end)..end]);
+                            self.at = (self.at + end + 1).min(self.code.len());
                             u32::from_str_radix(&digits.replace('_', ""), 16)
                                 .ok()
                                 .and_then(char::from_u32)
                                 .unwrap_or('?')
                         }
-                        b'\n' => {
+                        b'\n' | b'\r' => {
                             // A backslash at the end of a line joins the next one, less its indentation.
                             while matches!(self.peek(0), b' ' | b'\t' | b'\n' | b'\r') {
                                 self.at += 1;
@@ -589,8 +595,9 @@ fn scan(code: &str, file: &str, functions: &[Function], used: &mut BTreeMap<Stri
         match token {
             Token::End => return,
             Token::Mark(b'#') => {
-                // An attribute: `#[cfg(test)]` marks an item that is no part of the app.
-                if source.upcoming() == Token::Mark(b'!') {
+                // An attribute: `#[cfg(test)]` marks an item that is no part of the app; `#![cfg(test)]` the whole file.
+                let inner = source.upcoming() == Token::Mark(b'!');
+                if inner {
                     source.next();
                 }
                 if source.upcoming() != Token::Mark(b'[') {
@@ -610,6 +617,9 @@ fn scan(code: &str, file: &str, functions: &[Function], used: &mut BTreeMap<Stri
                     }
                 }
                 if attribute == "cfg(test)" {
+                    if inner {
+                        return;
+                    }
                     source.skip_item();
                 }
             }

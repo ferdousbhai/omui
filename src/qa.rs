@@ -224,10 +224,12 @@ fn start(app: &gtk::Application) {
         app: app.clone(),
         window,
         keys_seen: Rc::new(Cell::new(0)),
+        key_wake: Rc::new(RefCell::new(None)),
         watched: RefCell::new(Vec::new()),
     });
     glib::spawn_future_local(async move {
         let mut failed = false;
+        let mut dirty = true;
         loop {
             let Some(line) = read_line().await else {
                 // A script cut short, or a pipe closed early, has not passed.
@@ -250,12 +252,21 @@ fn start(app: &gtk::Application) {
             if verb == "quit" {
                 break;
             }
-            // Each command finds the window as it is drawn, laid out after the last, as a person would.
-            let result = match (painted(&qa.window, || ()).await, command) {
+            // Each command finds the window as it is drawn, laid out after the last, as a person would. Pure observers
+            // leave the window untouched, and `shot` waits for its own frame.
+            let sync = if dirty && verb != "shot" {
+                dirty = false;
+                painted(&qa.window, || ()).await
+            } else {
+                Ok(())
+            };
+            let result = match (sync, command) {
                 (Err(e), _) | (_, Err(e)) => Err(e),
                 (_, Ok(Value::Object(members))) => {
                     let command: Map = members.into_iter().collect();
-                    qa.run(&verb, &command).await
+                    let (result, changed) = qa.run(&verb, &command).await;
+                    dirty |= changed;
+                    result
                 }
                 (_, Ok(_)) => Err("a command is a JSON object".to_owned()),
             };
@@ -268,39 +279,93 @@ fn start(app: &gtk::Application) {
     });
 }
 
+/// A single-threaded one-shot wakeable value, so `painted` resumes on the exact frame callback instead of polling.
+struct Signal<T>(Rc<RefCell<(Option<T>, Option<std::task::Waker>)>>);
+
+impl<T> Clone for Signal<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> Signal<T> {
+    fn new() -> Self {
+        Self(Rc::new(RefCell::new((None, None))))
+    }
+
+    fn set(&self, value: T) {
+        let waker = {
+            let mut state = self.0.borrow_mut();
+            state.0 = Some(value);
+            state.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+impl<T> std::future::Future for Signal<T> {
+    type Output = T;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<T> {
+        let mut state = self.0.borrow_mut();
+        if let Some(value) = state.0.take() {
+            std::task::Poll::Ready(value)
+        } else {
+            state.1 = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    }
+}
+
+/// Resolves as soon as `seen` advances past `before`, woken by `Qa::watch`.
+struct KeyWait<'a> {
+    seen: &'a Cell<u64>,
+    before: u64,
+    wake: &'a RefCell<Option<std::task::Waker>>,
+}
+
+impl std::future::Future for KeyWait<'_> {
+    type Output = ();
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        if self.seen.get() != self.before {
+            std::task::Poll::Ready(())
+        } else {
+            *self.wake.borrow_mut() = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    }
+}
+
 /// Waits until `window` has been drawn once more, and runs `then` as it has been: until then GTK has no picture of
 /// what has changed in it. A moment later its picture may be gone again, as whatever asks for the next frame (a
 /// relayout, an animation) drops it: what reads the picture (`shot`) does so here.
 async fn painted<T: 'static>(window: &gtk::Window, then: impl FnOnce() -> T + 'static) -> Result<T, String> {
     let start = Instant::now();
-    let stopped = || (start.elapsed() > TIMEOUT).then(|| "the window is not being drawn".to_owned());
     let clock = loop {
         match window.frame_clock() {
             Some(clock) => break clock,
-            None => stopped().map_or(Ok(()), Err)?,
+            None if start.elapsed() > TIMEOUT => return Err("the window is not being drawn".to_owned()),
+            None => glib::timeout_future(Duration::from_millis(5)).await,
         }
-        glib::timeout_future(Duration::from_millis(10)).await;
     };
-    let done = Rc::new(RefCell::new(None));
+    let signal = Signal::new();
     let then = RefCell::new(Some(then));
     let handler = clock.connect_after_paint({
-        let done = done.clone();
+        let signal = signal.clone();
         move |_| {
             if let Some(then) = then.take() {
-                done.replace(Some(then()));
+                signal.set(then());
             }
         }
     });
     window.queue_draw();
-    let result = loop {
-        if let Some(value) = done.take() {
-            break Ok(value);
-        }
-        if let Some(e) = stopped() {
-            break Err(e);
-        }
-        glib::timeout_future(Duration::from_millis(10)).await;
-    };
+    let remaining = TIMEOUT.saturating_sub(start.elapsed());
+    let result = glib::future_with_timeout(remaining, signal)
+        .await
+        .map_err(|_| "the window is not being drawn".to_owned());
     clock.disconnect(handler);
     result
 }
@@ -345,6 +410,8 @@ struct Qa {
     window: gtk::Window,
     /// Key presses and releases the app's windows and popovers have had, counted as they arrive.
     keys_seen: Rc<Cell<u64>>,
+    /// Woken as soon as `keys_seen` advances, so `press` does not poll.
+    key_wake: Rc<RefCell<Option<std::task::Waker>>>,
     /// The windows and popovers that count them.
     watched: RefCell<Vec<(glib::WeakRef<gtk::Widget>, gtk::EventControllerLegacy)>>,
 }
@@ -357,12 +424,25 @@ fn obj(entries: [(&str, Value); 2]) -> Value {
 }
 
 impl Qa {
-    async fn run(&self, verb: &str, command: &Map) -> Answer {
+    /// Runs one command and reports whether the UI may have changed (requiring a paint before the next command).
+    async fn run(&self, verb: &str, command: &Map) -> (Answer, bool) {
         let timeout = command
             .get("timeout_ms")
             .and_then(Value::as_u64)
             .map_or(TIMEOUT, Duration::from_millis);
-        let target = Target::parse(command)?;
+        let target = match Target::parse(command) {
+            Ok(target) => target,
+            Err(error) => return (Err(error), false),
+        };
+        if verb == "wait" {
+            return self.wait(target.as_ref(), command, timeout).await;
+        }
+        let changed = !matches!(verb, "query" | "state" | "list" | "picker" | "shot");
+        let answer = self.run_verb(verb, command, target, timeout).await;
+        (answer, changed)
+    }
+
+    async fn run_verb(&self, verb: &str, command: &Map, target: Option<Target>, timeout: Duration) -> Answer {
         match verb {
             "click" => {
                 let widget = self.wait_for(target.as_ref(), timeout).await?;
@@ -446,8 +526,12 @@ impl Qa {
                     .and_then(Value::as_str)
                     .ok_or("`type` needs `text`")?;
                 for c in text.chars() {
-                    // SAFETY: GDK answers with a key symbol, one for any character.
-                    let key = unsafe { from_glib(gdk::unicode_to_keyval(c.into())) };
+                    let key = match c {
+                        '\n' => gdk::Key::Return,
+                        '\t' => gdk::Key::Tab,
+                        // SAFETY: GDK answers with a key symbol, one for any character.
+                        _ => unsafe { from_glib(gdk::unicode_to_keyval(c.into())) },
+                    };
                     self.press(key, gdk::ModifierType::empty()).await?;
                 }
                 Ok(Map::new())
@@ -474,7 +558,6 @@ impl Qa {
                 Ok(properties(&widget))
             }
             "state" => Ok(self.state()),
-            "wait" => self.wait(target.as_ref(), command, timeout).await,
             "resize" => {
                 let size = |key: &str| {
                     command
@@ -511,8 +594,13 @@ impl Qa {
                 let mut found = Vec::new();
                 for root in self.roots() {
                     walk(root.upcast_ref(), &mut |widget| {
-                        if widget.is_mapped() && target.matches(widget) && !names(widget).is_empty() {
-                            found.push(obj([("role", role(widget).into()), ("name", name(widget).into())]));
+                        if widget.is_mapped() && target.role.is_none_or(|r| widget.accessible_role() == r) {
+                            let all = names(widget);
+                            if let Some(first) = all.first()
+                                && target.name.as_ref().is_none_or(|wanted| all.contains(wanted))
+                            {
+                                found.push(obj([("role", role(widget).into()), ("name", first.as_str().into())]));
+                            }
                         }
                     });
                 }
@@ -598,21 +686,26 @@ impl Qa {
                 // More than one may be a page going while the next comes: an error only if it stays so.
                 Err(e) if start.elapsed() > timeout => return Err(e),
                 Ok(_) if start.elapsed() > timeout => return Err(format!("found no {target} on screen")),
-                _ => glib::timeout_future(Duration::from_millis(20)).await,
+                _ => glib::timeout_future(Duration::from_millis(5)).await,
             }
         }
     }
 
     /// Waits until each key of `command` other than the target's has the value `query` or `state` would answer.
-    async fn wait(&self, target: Option<&Target>, command: &Map, timeout: Duration) -> Answer {
+    /// Reports whether it had to wait for state to change asynchronously.
+    async fn wait(&self, target: Option<&Target>, command: &Map, timeout: Duration) -> (Answer, bool) {
         let expected: Vec<_> = command
             .iter()
             .filter(|(key, _)| !["do", "role", "name", "in", "timeout_ms"].contains(&key.as_str()))
             .collect();
         if target.is_none() && expected.is_empty() {
-            return Err("`wait` needs a role or a name, or what to wait for".to_owned());
+            return (
+                Err("`wait` needs a role or a name, or what to wait for".to_owned()),
+                false,
+            );
         }
         let start = Instant::now();
+        let mut waited = false;
         loop {
             let now = match target {
                 // Not there is not on screen, for a wait until something has gone.
@@ -621,9 +714,10 @@ impl Qa {
                     Ok(None) => Map::from_iter([("visible".to_owned(), false.into())]),
                     // More than one for now, as while one page goes and the next comes: waited out like any
                     // other state that is not the one asked for, and the error if it stays.
-                    Err(e) if start.elapsed() > timeout => return Err(e),
+                    Err(e) if start.elapsed() > timeout => return (Err(e), waited),
                     Err(_) => {
-                        glib::timeout_future(Duration::from_millis(20)).await;
+                        waited = true;
+                        glib::timeout_future(Duration::from_millis(5)).await;
                         continue;
                     }
                 },
@@ -638,12 +732,16 @@ impl Qa {
                     .all(|(key, value)| now.get(*key).is_some_and(|now| meets(now, value)))
             };
             if holds {
-                return Ok(now);
+                return (Ok(now), waited);
             }
             if start.elapsed() > timeout {
-                return Err(format!("still {} after {} ms", Value::from(now), timeout.as_millis()));
+                return (
+                    Err(format!("still {} after {} ms", Value::from(now), timeout.as_millis())),
+                    waited,
+                );
             }
-            glib::timeout_future(Duration::from_millis(20)).await;
+            waited = true;
+            glib::timeout_future(Duration::from_millis(5)).await;
         }
     }
 
@@ -734,18 +832,33 @@ impl Qa {
             let words = [event, 0, 0, key.into_glib() as i32, state.bits() as i32];
             send(&mut input.lock().unwrap_or_else(|e| e.into_inner()), &words)
                 .map_err(|e| format!("broadway input: {e}"))?;
-            let start = Instant::now();
-            while self.keys_seen.get() == before {
-                let waited = start.elapsed() > Duration::from_secs(2);
-                if event == KEY_PRESS && waited {
+            let wait_key = KeyWait {
+                seen: &self.keys_seen,
+                before,
+                wake: &self.key_wake,
+            };
+            if event == KEY_PRESS {
+                if glib::future_with_timeout(Duration::from_secs(2), wait_key)
+                    .await
+                    .is_err()
+                {
                     return Err("the key never reached a window".to_owned());
                 }
+            } else {
                 // A release lost with the window its press closed is lost as a keyboard's would be: the press is what
-                // the app acts on.
-                if event == KEY_RELEASE && (waited || !self.has_keyboard()) {
-                    break;
+                // the app acts on. Wake immediately when the release arrives, or notice quickly if the window closed.
+                let start = Instant::now();
+                while self.keys_seen.get() == before {
+                    if start.elapsed() > Duration::from_secs(2) || !self.has_keyboard() {
+                        break;
+                    }
+                    let wait_key = KeyWait {
+                        seen: &self.keys_seen,
+                        before,
+                        wake: &self.key_wake,
+                    };
+                    let _ = glib::future_with_timeout(Duration::from_millis(10), wait_key).await;
                 }
-                glib::timeout_future(Duration::from_millis(5)).await;
             }
         }
         // What the key started (a dialog closing, a page going back) has run by the next turn of the loop.
@@ -814,13 +927,16 @@ impl Qa {
         // Every event: a key controller would not see a release whose press another controller took.
         let events = gtk::EventControllerLegacy::new();
         events.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let seen = self.keys_seen.clone();
+        let (seen, wake) = (self.keys_seen.clone(), self.key_wake.clone());
         events.connect_event(move |_, event| {
             if matches!(
                 event.event_type(),
                 gdk::EventType::KeyPress | gdk::EventType::KeyRelease
             ) {
                 seen.set(seen.get() + 1);
+                if let Some(waker) = wake.borrow_mut().take() {
+                    waker.wake();
+                }
             }
             glib::Propagation::Proceed
         });
@@ -1122,18 +1238,41 @@ fn labelled_by(widget: &gtk::Widget) -> Vec<String> {
     let (Some(found), Some(root)) = (found, widget.root()) else {
         return Vec::new();
     };
-    let addresses: Vec<&str> = found
+    let addresses: Vec<usize> = found
         .split('>')
         .filter_map(|reference| reference.split_once('<').map(|(_, address)| address))
+        .filter_map(|address| usize::from_str_radix(address.trim_start_matches("0x"), 16).ok())
         .collect();
+    if addresses.is_empty() {
+        return Vec::new();
+    }
     let mut labels = vec![None; addresses.len()];
-    walk(root.upcast_ref(), &mut |other| {
-        let address = format!("{:p}", other.as_ptr());
-        if let Some(at) = addresses.iter().position(|a| *a == address) {
+    let mut remaining = addresses.len();
+    walk_until(root.upcast_ref(), &mut |other| {
+        let ptr = other.as_ptr() as usize;
+        if let Some(at) = addresses.iter().position(|a| *a == ptr) {
+            if labels[at].is_none() {
+                remaining -= 1;
+            }
             labels[at] = own_label(other);
         }
+        remaining == 0
     });
     labels.into_iter().flatten().collect()
+}
+
+fn walk_until(widget: &gtk::Widget, stop: &mut impl FnMut(&gtk::Widget) -> bool) -> bool {
+    if stop(widget) {
+        return true;
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        if walk_until(&widget, stop) {
+            return true;
+        }
+        child = widget.next_sibling();
+    }
+    false
 }
 
 fn role(widget: &gtk::Widget) -> String {
@@ -1157,7 +1296,9 @@ fn describe(widget: &gtk::Widget) -> String {
 
 /// What `query` answers for `widget`.
 fn properties(widget: &gtk::Widget) -> Map {
-    let focused = RootExt::focus(&widget.root().expect("found under a window"))
+    let focused = widget
+        .root()
+        .and_then(|root| RootExt::focus(&root))
         .is_some_and(|focus| &focus == widget || focus.is_ancestor(widget));
     let text: Option<String> = if let Some(editable) = widget.dynamic_cast_ref::<gtk::Editable>() {
         Some(editable.text().into())
@@ -1385,6 +1526,9 @@ static INPUT: OnceLock<Result<Input, String>> = OnceLock::new();
 /// (`OMUI_QA_INPUT`, which dev/qa.sh sets).
 fn connect(address: &str) -> Result<Input, String> {
     let mut socket = TcpStream::connect(address).map_err(|e| format!("broadway input at {address}: {e}"))?;
+    // Each key event and frame roundtrip is a tiny 26-byte WebSocket frame: without TCP_NODELAY, Nagle's algorithm
+    // plus Linux's 40 ms delayed ACK stalls every key press and every painted frame.
+    let _ = socket.set_nodelay(true);
     let request = format!(
         "GET /socket HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
          Sec-WebSocket-Key: b21lZ2FvbXVpcWFrZXlzIQ==\r\nSec-WebSocket-Version: 13\r\n\
@@ -1430,6 +1574,10 @@ fn answer_frames(mut socket: TcpStream, input: &Mutex<TcpStream>) -> std::io::Re
         };
         let mut message = vec![0; length as usize];
         socket.read_exact(&mut message)?;
+        // WebSocket close frame: the display is going away.
+        if head[0] & 0x0f == 8 {
+            return Ok(());
+        }
         for (serial, surface, tag) in roundtrips(&message) {
             let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
             send(
@@ -1493,11 +1641,13 @@ fn roundtrips(message: &[u8]) -> Vec<(u32, u16, u32)> {
 
 /// One input event as broadway's page sends it: a masked binary WebSocket frame of big-endian 32-bit words, the
 /// event, the last serial seen, a time, then the event's own.
-fn send(socket: &mut TcpStream, words: &[i32]) -> std::io::Result<()> {
+fn send(socket: &mut TcpStream, words: &[i32; 5]) -> std::io::Result<()> {
     // A zero mask, which leaves the words as they are.
-    let mut frame = vec![0x82, 0x80 | (words.len() * 4) as u8, 0, 0, 0, 0];
-    for word in words {
-        frame.extend(word.to_be_bytes());
+    let mut frame = [0u8; 6 + 5 * 4];
+    frame[0] = 0x82;
+    frame[1] = 0x80 | (5 * 4) as u8;
+    for (index, word) in words.iter().enumerate() {
+        frame[6 + index * 4..10 + index * 4].copy_from_slice(&word.to_be_bytes());
     }
     socket.write_all(&frame)
 }

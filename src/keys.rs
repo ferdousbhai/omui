@@ -13,7 +13,7 @@ use std::{
 
 use gtk::{gdk, glib, prelude::*};
 
-use crate::{Dialog, Group, Row, i18n};
+use crate::{Dialog, Group, Row};
 
 /// Whether the keyboard is in a text field of the window `widget` is in: an entry, a search or password entry, a
 /// spin button, a text view. A single key pressed there is a character typed, not a shortcut.
@@ -309,7 +309,7 @@ impl ShortcutOverlay {
         if self.is_open() {
             return;
         }
-        let dialog = Dialog::new(Some(&i18n::tr("Keyboard shortcuts")), None);
+        let dialog = Dialog::new(Some(""), None);
         // Its heading follows a switch while it is open; the sections are the app's, asked for as it opens.
         dialog.set_heading_translated("Keyboard shortcuts");
         let (scroll, column) = crate::page(480);
