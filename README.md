@@ -43,15 +43,12 @@ gets the same one.
 An Omarchy app has one short lowercase name (`notes`): its binary's, its `notes.desktop`'s, its icon's, and its
 windows' Wayland app id, which is how Hyprland and the launcher match a window to its desktop entry. A GApplication id
 needs a dot, so `omui::application` takes both: the dotted id for D-Bus (`com.example.Notes`) and the name. It sets the
-program's name to it, and gives every window added to the application the name as its Wayland app id on each map,
-where GTK would give the dotted id. omui's own windows (a dialog over a window without a `Shell`, and so the shortcut
-overlay there) get it too. A window an app keeps out of the application is named with `omui::name_window(&window)`.
-On X11 and broadway it does nothing; the program's name is X11's `WM_CLASS` already.
-
-So the second argument of `omui::application(id, name, …)` is the Wayland app id of every window the app shows, and
-an app needs no `gdk4-wayland` of its own: a window made with `.application(app)`, `set_application` or
-`add_window` is named as it joins, and any other window (a preview, a window kept out of the application so that
-closing it does not end the app) is one call away, `omui::name_window(&window)`, before or after it is shown.
+program's name to it and gives every window added to the application (by `.application(app)`, `set_application` or
+`add_window`) the name as its Wayland app id on each map, where GTK would give the dotted id, so an app needs no
+`gdk4-wayland` of its own. omui's own windows (a dialog over a window without a `Shell`, and so the shortcut overlay
+there) get it too. Any other window (a preview, or a window kept out of the application so closing it does not end the
+app) is named with `omui::name_window(&window)`, before or after it is shown. On X11 and broadway it does nothing; the
+program's name is X11's `WM_CLASS` already.
 
 An app that is handed files or URIs to open (a mail app given a `mailto:` link, a viewer given a file) starts with
 `omui::application_opening` instead: the same arguments and the same application, flagged `HANDLES_OPEN`, with a
@@ -74,9 +71,10 @@ what it got:
 hyprctl clients -j | jq -r '.[] | select(.pid == '"$(pgrep -x notes)"') | .class'   # notes, for every window
 ```
 
-`omui::application` goes first in `main`: it takes `GTK_THEME` out of the environment, because that variable loads a
-desktop theme under omui's whatever else is set. An app that builds its own `gtk::Application` and calls
-`Theme::install` removes the variable itself, before GTK starts.
+`omui::application` and `omui::application_opening` go at the start of `main` (after `i18n::register_all`, if used):
+they take `GTK_THEME` out of the environment, because that variable loads a desktop theme under omui's whatever else is
+set. An app that builds its own `gtk::Application` and calls `Theme::install` removes the variable itself, before GTK
+starts.
 
 A packaged app carries the Strata and Lucide notices with it, since its binary holds code adapted from Strata and
 the Lucide icons: ship [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)'s two entries and the texts under
@@ -86,7 +84,7 @@ the Lucide icons: ship [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)'s two en
 
 | | |
 |---|---|
-| `application`, `name_window`, `background`, `hold` | One-window application with the theme and the language installed, its windows named by the app's one name; work on a thread with the result on the main loop, and the application kept running until it is done |
+| `application`, `application_opening`, `name_window`, `background`, `hold` | One-window application (optionally handling files or URIs) with the theme and the language installed, its windows named by the app's one name; work on a thread with the result on the main loop, and the application kept running until it is done |
 | `Theme`, `Tokens`, `Colors`, `Rounding`, `blend`, `omarchy_state_dir`, `APP_PRIORITY` | The installed look, its colours, the theme's whole palette by name, Hyprland's rounding, a listener for what CSS cannot reach, and where an app's own stylesheets go |
 | `tr`, `trf`, `trn`, `trnf`, `tr!`, `trn!`, `i18n::*`, `Translator` | Every string in Omarchy's language, followed live: catalogs, plurals, text bound to a widget, numbers and dates, and the test that keeps the catalogs in step with the sources |
 | `Keys`, `on_key`, `quit_keys`, `text_has_focus`, `ShortcutOverlay`, `ShortcutSection` | Single keys that are characters while a field has the keyboard, the keys that quit, and the overlay that lists an app's shortcuts |
@@ -95,7 +93,7 @@ the Lucide icons: ship [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)'s two en
 | `icon_menu_button` | A menu button drawn as an icon button: a header bar's main menu |
 | `Shell`, `Toast`, `header`, `header_without_title`, `Title`, `claim_titlebar` | The window's overlay with toasts, and its header bar |
 | `Dialog`, `WeakDialog`, `confirm`, `confirmf`, `about`, `dialog_open`, `Appearance` | A dialog drawn inside its window, the question most of them are, an About dialog, and whether one is open |
-| `Split`, `Nav`, `tabs`, `on_narrow` | A sidebar beside content that becomes one pane in a narrow window, with a divider to drag if the app wants one; pages pushed one over another; the pages of a stack as tabs; a widget's width crossing a threshold |
+| `Split`, `WeakSplit`, `Nav`, `WeakNav`, `tabs`, `on_narrow` | A sidebar beside content that becomes one pane in a narrow window, with a divider to drag if the app wants one; pages pushed one over another; the pages of a stack as tabs; a widget's width crossing a threshold |
 | `clamp`, `page` | A child kept to a readable width; a scrolling column of groups |
 | `Group`, `Row`, `entry_row`, `password_row`, `switch_row`, `combo_row`, `ExpanderRow` | A titled, bordered list and the rows of a settings page or a form |
 | `label`, `badge`, `avatar`, `spinner`, `sidebar_row`, `single_tab_stop`, `clear`, `set_class` | Small builders; a list that Tab passes in one step |
@@ -368,16 +366,17 @@ window, in the user's language:
 
 | `PickError` | When | Says |
 |---|---|---|
-| `Unavailable(detail)` | No session bus, or no portal on it | No file chooser is available on this desktop. |
-| `Refused(detail)` | The portal would not show the dialog, or ended it with nothing | The desktop's file chooser would not open. |
-| `NoAnswer` | The portal did not take the request within ten seconds (`set_timeout`) | The desktop's file chooser did not answer. |
-| `Lost` | The portal, or the bus, went away while its dialog was open | The desktop's file chooser stopped while it was open. |
-| `Failed(text)` | An app's own text, for a fake or a picker of its own | The text |
+| `Unavailable(detail)` | No session bus or portal | `"No file chooser is available on this desktop."` |
+| `Refused(detail)` | Portal refused to open the dialog, or ended with no files | `"The desktop's file chooser would not open."` |
+| `NoAnswer` | No reply within ten seconds (`set_timeout`) | `"The desktop's file chooser did not answer."` |
+| `Lost` | Portal or bus dropped while the dialog was open | `"The desktop's file chooser stopped while it was open."` |
+| `Failed(text)` | App-supplied message (for a fake or custom picker) | `text` |
 
 What the system said (GIO's `Cannot autolaunch D-Bus without X11 $DISPLAY`) is for a log: `error.detail()`, and the
-error's `source()`. A QA script answers the next request with a failure or with files (`picker`, under Scripted QA). The app's code takes the trait, so its tests hand it a `FakeFilePicker`, which shows nothing,
-answers what it was given (`fake.answer(Ok(vec![path]))`) and remembers what it was asked (`fake.asked()`). The
-dialog is not tied to the app's window: that takes the window's Wayland handle, which is outside GTK's own crate.
+error's `source()`. A QA script answers the next request with a failure or with files (`picker`, under Scripted QA).
+The app's code takes the trait, so its tests hand it a `FakeFilePicker`, which shows nothing, answers what it was given
+(`fake.answer(Ok(vec![path]))`) and remembers what it was asked (`fake.asked()`). The dialog is not tied to a parent
+window.
 
 ## Toasts
 
@@ -436,7 +435,7 @@ A dialog with a heading or a body is 420 pixels wide, margins included, so its t
 narrower in a narrower window. `set_content_size` with a width sizes it by the app's widget instead, and a dialog with
 neither heading nor body is as wide as its widget. `set_close_button(true)` puts a close button beside the heading, as
 a preferences or About dialog has; `omui::about(&parent, name, version, text, Some(website))` is such a dialog.
-`confirm`'s Cancel is Alt+C.
+`confirm`'s Cancel is Alt+C, and for `Appearance::Destructive` Enter cancels as Escape does (otherwise Enter confirms).
 
 `set_content_size` is the size the app's widget has where there is room, as libadwaita's content size is. In a
 narrower window the widget is narrower; in one too low for the dialog it scrolls, and the heading and the responses
@@ -450,7 +449,7 @@ An open dialog follows a switch of language as the window under it does. `set_he
 each switch; `bind` runs a closure now and after each switch, for text built with arguments. `confirm` and `about` do
 this themselves: `confirm` translates the heading, body and button it is given (text already translated, or no
 catalog's, shows as it is), and its Cancel. `confirmf` is `confirm` for words with a name in them: each is
-translated and then filled from the arguments, again on each switch, with `confirm`'s Escape, close button and Enter.
+translated and then filled from the arguments, again on each switch, with `confirm`'s Cancel, Escape and Enter behaviour.
 
 ```rust
 omui::confirmf(&button, "Delete {}?", "{} will be gone from every device.", "_Delete", &[&name],
@@ -468,10 +467,6 @@ dialog.bind(move |dialog| dialog.set_body(&omui::trn!("{n} photos stay in the li
 dialog.add_response("delete", "_Delete");
 dialog.set_response_translated("delete", "_Delete");
 ```
-
-Escape closes the dialog on top wherever the keyboard is: GTK leaves the focus with no widget when the focused one is
-disabled or removed (a row's Put Back button that takes its row away), and the dialog has Escape, Enter and Tab from
-the window until it has the keyboard back.
 
 ## Panes and pages
 
@@ -583,7 +578,7 @@ GTK and Adwaita names are kept where one exists.
   `group-description` `boxed-list` `om-row` `row-title` `row-subtitle` `property` `entry-row` `expander-row`
   `expanded` `avatar` `keys` `keycap`
 
-Three of them mean something narrower than the same name in an app's old stylesheet:
+Three of them are narrower than their names suggest:
 
 - `sidebar` goes on the pane that holds the list and its footer, not on the list: it draws the pane's surface and
   its border. Rows come from `sidebar_row`.
@@ -644,16 +639,16 @@ The icons under `data/icons` are generated from Lucide by `dev/outline` and comm
 An app built with feature `qa` and run with `OMUI_QA=1` takes commands on stdin, one JSON object a line, and answers
 each, in order, on the open file descriptor `OMUI_QA_FD` names (above 2; dev/qa.sh opens 3), so what the app prints
 on stdout or stderr itself never mixes with them: `{"do": …, "ok": true, …}`, or `"ok": false` with an `error`. Without
-`OMUI_QA_FD` it exits with 2. The first failure ends the
-run, and the exit status is 1; so does a script that ends without `quit`, and a panic ends it at once with 101. Any
-GLib warning or critical fails the command it came in (`logged`), even one logged as the windows close after `quit`.
-Two are let pass: GTK's complaint that there is no accessibility bus, and broadway's one warning of a duplicate frame
-timing (below). `omui::application` starts it, so an app needs nothing but the feature, which a release build leaves
-off: it brings `serde_json`. It runs on a broadway display alone, and exits with 2 on any other.
+`OMUI_QA_FD` it exits with 2. The first failure ends the run, and the exit status is 1; so does a script that ends
+without `quit` (or a `close` the app ends on), and a panic ends it at once with 101. Any GLib warning or critical fails
+the command it came in (`logged`), even one logged as the windows close. Only GTK's missing-bus complaints and the
+connected-display timing warnings (below) are let pass. `omui::application` and `omui::application_opening` start it, so
+an app needs nothing but the feature, which a release build leaves off: it brings `serde_json`. It runs on a broadway
+display alone, and exits with 2 on any other.
 
-An app that builds its own `gtk::Application` (to handle `open`, say, for `mailto:` links) starts it itself, before
-`run`, with what `omui::application` does: `OMUI_QA` read once, any display but broadway refused as the application
-starts, and commands read from the window the first `activate` or `open` opened, after the app's own handlers:
+An app that builds its own `gtk::Application` starts it itself, before `run`, with what `omui::application` does:
+`OMUI_QA` read once, any display but broadway refused as the application starts, and commands read from the window the
+first `activate` or `open` opened, after the app's own handlers:
 
 ```rust
 #[cfg(feature = "qa")] // the app's own feature, `qa = ["omui/qa"]`
