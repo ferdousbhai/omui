@@ -24,15 +24,22 @@ trap 'exit 143' TERM
 mkdir -p "$root"/{home,config,state,data,cache,runtime}
 chmod 700 "$root/runtime"
 
-# A display number from this script's PID, so that two runs at once do not share one.
+# A display number from this script's PID and a private Unix socket for its HTTP server, so concurrent runs never
+# collide on a display or bind any TCP port.
 display=$(( 100 + $$ % 800 ))
-XDG_RUNTIME_DIR=$root/runtime gtk4-broadwayd ":$display" >"$root/broadwayd.log" 2>&1 &
+XDG_RUNTIME_DIR=$root/runtime gtk4-broadwayd --unixsocket "$root/runtime/http.sock" ":$display" \
+  >"$root/broadwayd.log" 2>&1 &
 broadway_pid=$!
-for _ in {1..50}; do
+for _ in {1..500}; do
   [[ -S $root/runtime/broadway$((display + 1)).socket ]] && break
   kill -0 "$broadway_pid" 2>/dev/null || { cat "$root/broadwayd.log" >&2; exit 1; }
-  sleep 0.1
+  sleep 0.01
 done
+if [[ ! -S $root/runtime/broadway$((display + 1)).socket ]]; then
+  echo "gtk-tests: broadwayd did not create its socket" >&2
+  cat "$root/broadwayd.log" >&2
+  exit 1
+fi
 
 cd "$here/.."
 # Cargo and rustup keep their own homes under the real one.
@@ -44,7 +51,7 @@ status=0
   HOME="$root/home" XDG_CONFIG_HOME="$root/config" XDG_STATE_HOME="$root/state" XDG_DATA_HOME="$root/data" \
   XDG_CACHE_HOME="$root/cache" XDG_RUNTIME_DIR="$root/runtime" GTK_A11Y=test \
   GDK_BACKEND=broadway BROADWAY_DISPLAY=":$display" \
-  cargo test --all-features "$@" -- --ignored 2>&1 1>&3 3>&- | tee "$root/stderr" >&2
+  cargo test --all-features --lib "$@" -- --ignored 2>&1 1>&3 3>&- | tee "$root/stderr" >&2
 } 3>&1 || status=$?
 (( status == 0 )) || exit "$status"
 

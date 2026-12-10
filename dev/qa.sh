@@ -48,13 +48,23 @@ trap 'exit 143' TERM
 mkdir -p "$root"/{home,config,state,data,cache,runtime}
 chmod 700 "$root/runtime"
 
-# A display number and input port from this script's PID, so that two runs at once do not share one. For the run,
-# broadwayd listens on that TCP port on 127.0.0.1 alone (not on another interface), where the app connects to send
-# key presses (`key`, `type`) as broadway's web page would.
-display=$(( 100 + $$ % 800 ))
+# A display number and input port from OMUI_QA_DISPLAY (when a parallel runner assigns one) or this script's PID, so
+# that two runs at once do not share one. For the run, broadwayd listens on that TCP port on 127.0.0.1 alone (not on
+# another interface), where the app connects to send key presses (`key`, `type`) as broadway's web page would.
+if [[ -n ${OMUI_QA_DISPLAY:-} ]]; then
+  [[ $OMUI_QA_DISPLAY =~ ^[0-9]+$ ]] && (( OMUI_QA_DISPLAY >= 100 && OMUI_QA_DISPLAY < 900 )) || {
+    echo "qa: OMUI_QA_DISPLAY must be an integer in 100..899 (got $OMUI_QA_DISPLAY)" >&2
+    exit 2
+  }
+  display=$OMUI_QA_DISPLAY
+else
+  display=$(( 100 + $$ % 800 ))
+fi
 port=$(( 8080 + display ))
 # Past a port something else on this computer listens on: broadwayd would start without it, and no key would arrive.
+tries=0
 while (exec 3<> "/dev/tcp/127.0.0.1/$port") 2>/dev/null; do
+  (( ++tries < 800 )) || { echo "qa: no free broadway port in 8180..8979" >&2; exit 1; }
   display=$(( 100 + (display - 99) % 800 ))
   port=$(( 8080 + display ))
 done
@@ -63,11 +73,16 @@ rm -f -- "$root/runtime/broadway$((display + 1)).socket"
 XDG_RUNTIME_DIR=$root/runtime gtk4-broadwayd --address 127.0.0.1 --port "$port" ":$display" \
   >"$root/broadwayd.log" 2>&1 &
 broadway_pid=$!
-for _ in {1..50}; do
+for _ in {1..500}; do
   [[ -S $root/runtime/broadway$((display + 1)).socket ]] && break
   kill -0 "$broadway_pid" 2>/dev/null || { cat "$root/broadwayd.log" >&2; exit 1; }
-  sleep 0.1
+  sleep 0.01
 done
+if [[ ! -S $root/runtime/broadway$((display + 1)).socket ]]; then
+  echo "qa: broadwayd did not create its socket" >&2
+  cat "$root/broadwayd.log" >&2
+  exit 1
+fi
 
 # Under gdb, a crash stops the app where it happened: the backtrace of every thread is printed, and the run exits
 # with the status the crash would have given it, 128 and the signal. Every other signal goes to the app as it would,

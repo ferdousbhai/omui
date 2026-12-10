@@ -592,6 +592,9 @@ the arrows move inside it, so a selection that follows the keyboard does not loa
 
 ## Working on it
 
+`dev/check.sh` runs the whole suite (format, clippy, unit tests, GTK tests and the gallery QA scripts in parallel).
+Its pieces can also be run on their own:
+
 ```sh
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings

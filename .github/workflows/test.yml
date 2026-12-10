@@ -6,6 +6,10 @@ on:
     # A tag names a commit a branch has already had tested.
     branches: ['**']
 
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -23,36 +27,53 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - name: Install what omui builds and tests with
-        # glib2 has glib-compile-resources, which the build needs; gtk4 has the broadway display the GTK tests run
-        # on; the font is the interface's own, and the container has none at all until one is installed; gdb prints
-        # a crashed app's backtrace (OMUI_QA_BACKTRACE).
+        # gcc and pkgconf suffice for building (instead of all of base-devel); glib2 has glib-compile-resources;
+        # gtk4 has the broadway display the GTK tests run on; the font is the interface's own, and the container has
+        # none at all until one is installed; gdb prints a crashed app's backtrace (OMUI_QA_BACKTRACE).
         run: >
-          pacman -Syu --noconfirm --needed git base-devel rust gtk4 glib2 glib2-devel dbus
+          pacman -Syu --noconfirm --needed git gcc pkgconf rust gtk4 glib2 glib2-devel dbus
           ttf-jetbrains-mono gdb
 
       - uses: actions/checkout@v7
-
-      - name: Name what the dependencies were built with
-        id: built-with
-        run: echo "versions=$(pacman -Q rust gtk4 glib2 pango cairo gdk-pixbuf2 graphene | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-
-      - name: Keep the built dependencies
-        # Half of a run was building gtk4 and what it stands on, twice: once for clippy and once for the tests. They
-        # are kept until the lock file, the compiler or Arch's GTK changes; omui itself is built anew each time, its
-        # sources being newer than what was kept.
-        uses: actions/cache@v6
-        with:
-          path: target
-          key: target-${{ steps.built-with.outputs.versions }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Set up a user and a locale like a desktop's
         # The tests write under a home of their own, as an ordinary user does; and the container generates no locale,
         # where a desktop has at least English's for numbers and dates.
         run: |
           useradd -m tester
-          chown -R tester .
           sed -i 's/^#en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen
           locale-gen
+
+      - name: Name what the dependencies were built with
+        id: built-with
+        run: |
+          versions=$(pacman -Q rust gtk4 glib2 pango cairo gdk-pixbuf2 graphene | sha256sum | cut -c1-16)
+          # Strip omui's own version so release bumps do not invalidate the dependency cache.
+          deps=$(awk -v RS='' '/\nname = "omui"\n/ { sub(/\nversion = "[^"]*"/, "") } { print }' Cargo.lock \
+            | sha256sum | cut -c1-16)
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+          echo "deps=$deps" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the built dependencies
+        # Half of a run was building gtk4 and what it stands on, twice: once for clippy and once for the tests. They
+        # are kept until a dependency, the compiler or Arch's GTK changes; incremental state and QA screenshots are
+        # left out so the cache stays lean.
+        uses: actions/cache@v6
+        with:
+          path: |
+            target
+            !target/debug/incremental
+            !target/qa-*.png
+            /home/tester/.cargo/registry/cache
+            /home/tester/.cargo/registry/index
+          key: target-${{ steps.built-with.outputs.versions }}-${{ steps.built-with.outputs.deps }}
+          restore-keys: |
+            target-${{ steps.built-with.outputs.versions }}-
+
+      - name: Give tester ownership of checkout and restored cache
+        run: |
+          mkdir -p /home/tester/.cargo
+          chown -R tester . /home/tester/.cargo
 
       - name: Format
         run: su tester -c 'cargo fmt --check'
@@ -66,34 +87,7 @@ jobs:
         # the test's own.
         run: su tester -c 'LANG=en_US.UTF-8 cargo test --locked --all-features'
 
-      - name: Test with GTK running
-        # `cargo test` lists these as ignored: they need a display. The script starts a broadway display, which
-        # shows nothing, with a private home, and runs them there.
-        run: su tester -c 'LANG=en_US.UTF-8 dev/gtk-tests.sh --locked'
-
-      - name: Drive the gallery by script
-        # The widgets as an app has them, driven by key presses and clicks on a broadway display of their own; any
-        # GLib warning fails the run. The last script must fail: it has the gallery log a critical.
-        run: |
-          su tester -c 'cargo build --locked --example gallery --features qa'
-          su tester -c 'LANG=en_US.UTF-8 dev/qa.sh target/debug/examples/gallery dev/qa/gallery.jsonl'
-          su tester -c 'LANG=en_US.UTF-8 dev/qa.sh target/debug/examples/gallery dev/qa/icons.jsonl'
-          su tester -c 'LANG=en_US.UTF-8 dev/qa.sh target/debug/examples/gallery dev/qa/close.jsonl'
-          if su tester -c 'LANG=en_US.UTF-8 dev/qa.sh target/debug/examples/gallery dev/qa/critical.jsonl'; then
-            echo "a GLib critical did not fail the run" >&2
-            exit 1
-          fi
-
-      - name: Print a crashed app's backtrace
-        # Under gdb (OMUI_QA_BACKTRACE=1) the gallery aborts: the run exits as the abort would have, 134, and prints
-        # where it was, the gallery's own frames among the backtrace's (named by its symbols: this build keeps no
-        # debug information).
-        run: |
-          status=0
-          su tester -c 'LANG=en_US.UTF-8 OMUI_QA_BACKTRACE=1 dev/qa.sh target/debug/examples/gallery dev/qa/crash.jsonl' \
-            > crash.log 2>&1 || status=$?
-          cat crash.log
-          if [[ $status != 134 ]] || ! grep -q ' in gallery::' crash.log; then
-            echo "a crash under OMUI_QA_BACKTRACE=1 did not end the run with its backtrace (status $status)" >&2
-            exit 1
-          fi
+      - name: Test with GTK running and drive the gallery
+        # GTK broadway tests and all five QA scripts (including critical failure and gdb backtrace checks) run in
+        # parallel, each on its own private broadway display.
+        run: su tester -c 'LANG=en_US.UTF-8 dev/check.sh --gtk-qa'
