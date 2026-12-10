@@ -124,7 +124,7 @@ impl Group {
 
     /// Makes `text`, translated, the title, now and after each switch of language, for as long as the group lives:
     /// a page relabels in place, and need not be built again. `text` is the English, a string literal as
-    /// [`crate::tr`]'s is. A later call replaces this one, and [`Group::set_title`] ends it.
+    /// [`crate::tr()`]'s is. A later call replaces this one, and [`Group::set_title`] ends it.
     pub fn set_title_translated(&self, text: &str) {
         let group = self.weak();
         translated(self.widget.upcast_ref(), "title", text, move |title| {
@@ -280,7 +280,7 @@ impl Row {
     }
 
     /// Makes `text`, translated, the title, now and after each switch of language, for as long as the row lives.
-    /// `text` is the English, a string literal as [`crate::tr`]'s is. A later call replaces this one, and
+    /// `text` is the English, a string literal as [`crate::tr()`]'s is. A later call replaces this one, and
     /// [`Row::set_title`] ends it.
     pub fn set_title_translated(&self, text: &str) {
         self.bind_title(text);

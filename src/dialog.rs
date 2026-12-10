@@ -310,7 +310,7 @@ impl Dialog {
     }
 
     /// Runs `set` on the dialog now and after each switch of language, for as long as the dialog lives: where it
-    /// writes its text again with [`crate::tr`] and its kin, a body with a name in it among them.
+    /// writes its text again with [`crate::tr()`] and its kin, a body with a name in it among them.
     ///
     /// ```ignore
     /// dialog.bind(move |dialog| dialog.set_body(&omui::tr!("{} will be deleted.", name)));
@@ -326,7 +326,7 @@ impl Dialog {
     }
 
     /// Makes `text`, translated, the heading, now and after each switch of language: an open dialog turns to the
-    /// new language with the window under it. `text` is the English, a string literal as [`crate::tr`]'s is.
+    /// new language with the window under it. `text` is the English, a string literal as [`crate::tr()`]'s is.
     ///
     /// A later call replaces this one rather than adding to it, and [`Dialog::set_heading`] ends it: the heading is
     /// the newest text given, after a switch too. The body and each response's label are bound apart.
@@ -1035,7 +1035,7 @@ fn mnemonic_label(widget: &gtk::Widget, key: gdk::Key) -> Option<gtk::Label> {
 /// that button is chosen. Enter chooses it too, unless it is destructive: then Enter cancels, as Escape does.
 ///
 /// The heading, the body and the label are translated as the dialog opens and again after each switch of language
-/// while it is open, so an app may give them in English, as it gives [`crate::tr`] its text (its catalog check then
+/// while it is open, so an app may give them in English, as it gives [`crate::tr()`] its text (its catalog check then
 /// counts `confirm`'s arguments 1 to 3: [`crate::i18n::CatalogCheck::function`]). Text already translated, or
 /// that is no catalog's, is shown as it is given.
 pub fn confirm(

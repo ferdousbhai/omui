@@ -52,10 +52,10 @@ chmod 700 "$root/runtime"
 # that two runs at once do not share one. For the run, broadwayd listens on that TCP port on 127.0.0.1 alone (not on
 # another interface), where the app connects to send key presses (`key`, `type`) as broadway's web page would.
 if [[ -n ${OMUI_QA_DISPLAY:-} ]]; then
-  [[ $OMUI_QA_DISPLAY =~ ^[0-9]+$ ]] && (( OMUI_QA_DISPLAY >= 100 && OMUI_QA_DISPLAY < 900 )) || {
+  if [[ ! $OMUI_QA_DISPLAY =~ ^[0-9]+$ ]] || (( OMUI_QA_DISPLAY < 100 || OMUI_QA_DISPLAY >= 900 )); then
     echo "qa: OMUI_QA_DISPLAY must be an integer in 100..899 (got $OMUI_QA_DISPLAY)" >&2
     exit 2
-  }
+  fi
   display=$OMUI_QA_DISPLAY
 else
   display=$(( 100 + $$ % 800 ))
