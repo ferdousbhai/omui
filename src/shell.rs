@@ -301,11 +301,18 @@ impl Title {
     }
 
     pub fn set_title(&self, title: &str) {
-        self.title.set_label(title);
+        if self.title.label().as_str() != title {
+            self.title.set_label(title);
+        }
     }
 
     pub fn set_subtitle(&self, subtitle: &str) {
-        self.subtitle.set_label(subtitle);
-        self.subtitle.set_visible(!subtitle.is_empty());
+        if self.subtitle.label().as_str() != subtitle {
+            self.subtitle.set_label(subtitle);
+        }
+        let visible = !subtitle.is_empty();
+        if self.subtitle.get_visible() != visible {
+            self.subtitle.set_visible(visible);
+        }
     }
 }

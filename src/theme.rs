@@ -79,45 +79,49 @@ impl Tokens {
     }
 
     fn from_values(name: &str, values: &HashMap<&str, &str>) -> Option<Tokens> {
-        let get = |key: &str| values.get(key).copied().and_then(canonical);
-        let source_background = get("background")?;
+        let get = |key: &str| values.get(key).copied().and_then(channels);
+        let source_bg = get("background")?;
         let text = get("foreground")?;
         let accent = get("accent")?;
-        let background = get("dark_background").unwrap_or_else(|| source_background.clone());
-        let light = mode(values).unwrap_or_else(|| luminance(&source_background) > 0.45);
+        let bg = get("dark_background").unwrap_or(source_bg);
+        let bg_lum = luminance_rgb(bg);
+        let light = mode(values).unwrap_or_else(|| luminance_rgb(source_bg) > 0.45);
         // A theme without its own green or yellow gets a fixed hue pulled a quarter of the way to its text colour, so
         // the two sit in the palette instead of on top of it.
-        let toned = |hue: &str| blend(hue, &text, 0.25);
-        let status = |color: String| readable(&color, &background, &text, STATUS_CONTRAST);
+        let toned = |hue: [u8; 3]| blend_rgb(hue, text, 0.25);
+        let status = |color: [u8; 3]| format_hex(readable_rgb(color, bg_lum, text, STATUS_CONTRAST));
+        let background = format_hex(bg);
         Some(Tokens {
             name: name.to_owned(),
-            danger: status(get("red").or_else(|| get("color1")).unwrap_or_else(|| "#e5484d".into())),
+            danger: status(get("red").or_else(|| get("color1")).unwrap_or([0xe5, 0x48, 0x4d])),
             success: status(
                 get("green")
                     .or_else(|| get("color2"))
-                    .unwrap_or_else(|| toned("#46a758")),
+                    .unwrap_or_else(|| toned([0x46, 0xa7, 0x58])),
             ),
             warning: status(
                 get("yellow")
                     .or_else(|| get("color3"))
-                    .unwrap_or_else(|| toned("#ffb224")),
+                    .unwrap_or_else(|| toned([0xff, 0xb2, 0x24])),
             ),
             // Some themes set lighter_background equal to background, which would hide hover.
-            muted: get("lighter_background")
-                .filter(|l| *l != source_background)
-                .unwrap_or_else(|| blend(&source_background, &text, 0.10)),
-            highlight: get("selection").unwrap_or_else(|| blend(&source_background, &accent, 0.25)),
-            border: get("muted").unwrap_or_else(|| blend(&source_background, &text, 0.36)),
-            dim_text: readable(
-                &blend(&source_background, &text, 0.62),
-                &background,
-                &text,
-                TEXT_CONTRAST,
+            muted: format_hex(
+                get("lighter_background")
+                    .filter(|l| *l != source_bg)
+                    .unwrap_or_else(|| blend_rgb(source_bg, text, 0.10)),
             ),
+            highlight: format_hex(get("selection").unwrap_or_else(|| blend_rgb(source_bg, accent, 0.25))),
+            border: format_hex(get("muted").unwrap_or_else(|| blend_rgb(source_bg, text, 0.36))),
+            dim_text: format_hex(readable_rgb(
+                blend_rgb(source_bg, text, 0.62),
+                bg_lum,
+                text,
+                TEXT_CONTRAST,
+            )),
             surface: background.clone(),
             background,
-            text,
-            accent,
+            text: format_hex(text),
+            accent: format_hex(accent),
             light,
         })
     }
@@ -278,8 +282,28 @@ fn channels(color: &str) -> Option<[u8; 3]> {
     }
 }
 
+fn format_hex([r, g, b]: [u8; 3]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = [
+        b'#',
+        HEX[(r >> 4) as usize],
+        HEX[(r & 0xf) as usize],
+        HEX[(g >> 4) as usize],
+        HEX[(g & 0xf) as usize],
+        HEX[(b >> 4) as usize],
+        HEX[(b & 0xf) as usize],
+    ];
+    // SAFETY: `bytes` is pure ASCII hex.
+    unsafe { std::str::from_utf8_unchecked(&bytes) }.to_owned()
+}
+
 fn canonical(value: &str) -> Option<String> {
-    channels(value).map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"))
+    channels(value).map(format_hex)
+}
+
+fn blend_rgb(l: [u8; 3], r: [u8; 3], t: f64) -> [u8; 3] {
+    let ch = |i: usize| (f64::from(l[i]) + (f64::from(r[i]) - f64::from(l[i])) * t).round() as u8;
+    [ch(0), ch(1), ch(2)]
 }
 
 /// The colour `t` of the way from `a` to `b` (both hex), as `#rrggbb`. When either cannot be read, `b`.
@@ -287,12 +311,11 @@ pub fn blend(a: &str, b: &str, t: f64) -> String {
     let (Some(l), Some(r)) = (channels(a), channels(b)) else {
         return b.to_owned();
     };
-    let ch = |i: usize| (f64::from(l[i]) + (f64::from(r[i]) - f64::from(l[i])) * t).round() as u8;
-    format!("#{:02x}{:02x}{:02x}", ch(0), ch(1), ch(2))
+    format_hex(blend_rgb(l, r, t))
 }
 
-fn luminance(color: &str) -> f64 {
-    let c = channels(color).unwrap_or([0, 0, 0]).map(|v| {
+fn luminance_rgb(c: [u8; 3]) -> f64 {
+    let lin = c.map(|v| {
         let v = f64::from(v) / 255.0;
         if v <= 0.04045 {
             v / 12.92
@@ -300,7 +323,11 @@ fn luminance(color: &str) -> f64 {
             ((v + 0.055) / 1.055).powf(2.4)
         }
     });
-    c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722
+    lin[0] * 0.2126 + lin[1] * 0.7152 + lin[2] * 0.0722
+}
+
+fn luminance(color: &str) -> f64 {
+    luminance_rgb(channels(color).unwrap_or([0, 0, 0]))
 }
 
 /// WCAG's floor for body text, which secondary text is.
@@ -308,19 +335,38 @@ const TEXT_CONTRAST: f64 = 4.5;
 /// WCAG's floor for large text and for graphics: a status colour is a word or two, an icon, or a border.
 const STATUS_CONTRAST: f64 = 3.0;
 
-/// The WCAG contrast ratio of two colours, 1 to 21.
-fn contrast(a: &str, b: &str) -> f64 {
-    let (a, b) = (luminance(a), luminance(b));
+fn contrast_lum(a: f64, b: f64) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The WCAG contrast ratio of two colours, 1 to 21.
+#[cfg(test)]
+fn contrast(a: &str, b: &str) -> f64 {
+    contrast_lum(luminance(a), luminance(b))
+}
+
+fn readable_rgb(color: [u8; 3], bg_lum: f64, text: [u8; 3], ratio: f64) -> [u8; 3] {
+    for step in 0..=10 {
+        let candidate = if step == 0 {
+            color
+        } else {
+            blend_rgb(color, text, f64::from(step) / 10.0)
+        };
+        if contrast_lum(luminance_rgb(candidate), bg_lum) >= ratio {
+            return candidate;
+        }
+    }
+    text
 }
 
 /// `color`, moved toward `text` a tenth at a time until it reads at `ratio` on `background`. A colour that already
 /// does is returned as it is, and none ends up past `text`.
+#[cfg(test)]
 fn readable(color: &str, background: &str, text: &str, ratio: f64) -> String {
-    (0..=10)
-        .map(|step| blend(color, text, f64::from(step) / 10.0))
-        .find(|candidate| contrast(candidate, background) >= ratio)
-        .unwrap_or_else(|| text.to_owned())
+    let (Some(c), Some(bg), Some(t)) = (channels(color), channels(background), channels(text)) else {
+        return text.to_owned();
+    };
+    format_hex(readable_rgb(c, luminance_rgb(bg), t, ratio))
 }
 
 /// `$HOME`, read from the environment each time: glib caches its own answer.
@@ -491,11 +537,13 @@ pub struct Theme {
     display: gdk::Display,
     base: gtk::CssProvider,
     applied_light: Cell<Option<bool>>,
+    applied_font: RefCell<String>,
+    applied_css: RefCell<String>,
     tokens_css: gtk::CssProvider,
     palette: Rc<Palette>,
     rounding: Rc<crate::Rounding>,
     /// Each with the id its anchor's destroy handler removes it by.
-    listeners: RefCell<Vec<(u64, Listener)>>,
+    listeners: RefCell<BTreeMap<u64, Listener>>,
     next_listener: Cell<u64>,
 }
 
@@ -534,6 +582,8 @@ impl Theme {
                 display: display.clone(),
                 base: gtk::CssProvider::new(),
                 applied_light: Cell::new(None),
+                applied_font: RefCell::new(String::new()),
+                applied_css: RefCell::new(String::new()),
                 tokens_css: gtk::CssProvider::new(),
                 palette: Palette::follow(move |_| {
                     if let Some(theme) = palette.upgrade() {
@@ -547,7 +597,7 @@ impl Theme {
                         theme.changed();
                     }
                 }),
-                listeners: RefCell::new(Vec::new()),
+                listeners: RefCell::new(BTreeMap::new()),
                 next_listener: Cell::new(0),
             }
         });
@@ -620,7 +670,7 @@ impl Theme {
         self.apply();
         let tokens = self.tokens();
         // Cloned out first: a listener may add or drop listeners.
-        let listeners: Vec<_> = self.listeners.borrow().iter().map(|(_, f)| f.clone()).collect();
+        let listeners: Vec<_> = self.listeners.borrow().values().cloned().collect();
         for listener in listeners {
             listener(&tokens);
         }
@@ -631,15 +681,14 @@ impl Theme {
     /// drawing). The listener lives as long as `anchor`; `f` must not hold `anchor` strongly, or neither is freed.
     pub fn on_change<W: IsA<gtk::Widget>>(self: &Rc<Self>, anchor: &W, f: impl Fn(&Tokens) + 'static) {
         let id = self.next_listener.replace(self.next_listener.get() + 1);
-        self.listeners.borrow_mut().push((id, Rc::new(f)));
+        self.listeners.borrow_mut().insert(id, Rc::new(f));
         let weak = Rc::downgrade(self);
         anchor.connect_destroy(move |_| {
-            // Dropped once the list is let go: what the listener held may be destroyed as it goes, and come back here.
-            // As the process ends the theme may be going itself, with the list taken, and there is nothing to remove.
+            // Dropped once the map is let go: what the listener held may be destroyed as it goes, and come back here.
+            // As the process ends the theme may be going itself, with the map taken, and there is nothing to remove.
             let removed = weak.upgrade().and_then(|theme| {
                 let mut listeners = theme.listeners.try_borrow_mut().ok()?;
-                let at = listeners.iter().position(|(listener, _)| *listener == id)?;
-                Some(listeners.remove(at))
+                listeners.remove(&id)
             });
             drop(removed);
         });
@@ -663,8 +712,10 @@ impl Theme {
         let t = self.tokens();
         let root = Self::root_font_px();
         let scheme = if t.light { "light" } else { "dark" };
-        // Reloading GTK's built-in stylesheet is only needed when the light/dark polarity changes.
-        if self.applied_light.replace(Some(t.light)) != Some(t.light) {
+        let polarity_changed = self.applied_light.replace(Some(t.light)) != Some(t.light);
+        let settings = gtk::Settings::for_display(&self.display);
+        // Reloading GTK's built-in stylesheet and color-scheme settings is only needed when light/dark polarity changes.
+        if polarity_changed {
             // The built-in theme's variant follows the palette, not the desktop. Before GTK 4.20 the variants are two
             // files. Since then both names hold one sheet that chooses by media query, and a provider answers the query
             // from its own properties, which nothing sets for a provider an application made.
@@ -675,18 +726,21 @@ impl Theme {
             } else {
                 "@import url(\"resource:///org/gtk/libgtk/theme/Default/gtk-dark.css\");"
             });
+            // Whatever else asks GTK for the colour scheme gets the palette's too: the setting since GTK 4.20, the
+            // dark-theme flag before.
+            if settings.find_property("gtk-interface-color-scheme").is_some() {
+                set_enum(&settings, "gtk-interface-color-scheme", scheme);
+            } else {
+                // By name: the typed setter is deprecated in the bindings of an app built for GTK 4.20, which takes
+                // the branch above anyway.
+                settings.set_property("gtk-application-prefer-dark-theme", !t.light);
+            }
         }
-        let settings = gtk::Settings::for_display(&self.display);
-        // Whatever else asks GTK for the colour scheme gets the palette's too: the setting since GTK 4.20, the
-        // dark-theme flag before.
-        if settings.find_property("gtk-interface-color-scheme").is_some() {
-            set_enum(&settings, "gtk-interface-color-scheme", scheme);
-        } else {
-            // By name: the typed setter is deprecated in the bindings of an app built for GTK 4.20, which takes
-            // the branch above anyway.
-            settings.set_property("gtk-application-prefer-dark-theme", !t.light);
+        let font = format!("JetBrains Mono {root}px");
+        if *self.applied_font.borrow() != font {
+            settings.set_gtk_font_name(Some(&font));
+            self.applied_font.replace(font);
         }
-        settings.set_gtk_font_name(Some(&format!("JetBrains Mono {root}px")));
         let colors = [
             ("bg", &t.background),
             ("surface", &t.surface),
@@ -713,7 +767,10 @@ impl Theme {
             css,
             "window, popover, popover.background, tooltip {{ font-size: {root}px; }}"
         );
-        self.tokens_css.load_from_string(&css);
+        if *self.applied_css.borrow() != css {
+            self.tokens_css.load_from_string(&css);
+            self.applied_css.replace(css);
+        }
     }
 }
 

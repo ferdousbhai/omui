@@ -39,8 +39,8 @@ mod check;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
-    fmt::Display,
+    collections::{BTreeMap, HashMap},
+    fmt::{Display, Write as _},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, LazyLock, RwLock, RwLockReadGuard},
@@ -130,18 +130,23 @@ impl Catalogs {
 
 /// The text for `text` in `table`, with the form for `count` when it is a counted string. English when the table
 /// has none.
-fn resolve(table: &Table, text: &str, count: Option<i64>) -> String {
+fn resolve_ref<'a>(table: &'a Table, text: &'a str, count: Option<i64>) -> &'a str {
     match table.get(text) {
-        Some((Entry::Text(translation), _)) => translation.clone(),
+        Some((Entry::Text(translation), _)) => translation.as_str(),
         Some((Entry::Forms(forms), origin)) => {
             let category = count.map_or("other", |count| plural_category(origin, count));
             let form = |wanted: &str| forms.iter().find(|(category, _)| category == wanted);
             form(category)
                 .or_else(|| form("other"))
-                .map_or_else(|| text.to_owned(), |(_, form)| form.clone())
+                .map_or(text, |(_, form)| form.as_str())
         }
-        None => text.to_owned(),
+        None => text,
     }
+}
+
+#[cfg(test)]
+fn resolve(table: &Table, text: &str, count: Option<i64>) -> String {
+    resolve_ref(table, text, count).to_owned()
 }
 
 /// How a language writes a number: what stands for the decimal point, and what sets off each three digits.
@@ -169,8 +174,8 @@ struct State {
     /// The opened C library locale for this language, kept across calls so `newlocale` runs once per switch.
     locale: Option<libc_locale::Locale>,
     numbers: Numbers,
-    time_short_format: String,
-    day_month_format: String,
+    time_short_format: libc_locale::PreparedFormat,
+    day_month_format: libc_locale::PreparedFormat,
     rtl: bool,
 }
 
@@ -180,7 +185,7 @@ static STATE: LazyLock<RwLock<State>> = LazyLock::new(|| {
         .register("en", OMUI_ENGLISH)
         .expect("omui's own catalog is a JSON object");
     let table = catalogs.table("en");
-    let (time_short_format, day_month_format) = derived_formats(None);
+    let (time_short, day_month) = derived_formats(None);
     RwLock::new(State {
         language: "en".to_owned(),
         catalogs,
@@ -188,8 +193,8 @@ static STATE: LazyLock<RwLock<State>> = LazyLock::new(|| {
         registry: None,
         locale: None,
         numbers: Numbers::english(),
-        time_short_format,
-        day_month_format,
+        time_short_format: libc_locale::PreparedFormat::new(time_short),
+        day_month_format: libc_locale::PreparedFormat::new(day_month),
         rtl: false,
     })
 });
@@ -291,7 +296,7 @@ pub fn is_rtl() -> bool {
 /// `text` in the language in use, for a text that is not written in the source: one read from a file or built at
 /// run time. A literal goes through [`tr`], which [`CatalogCheck`] can check against the catalogs.
 pub fn translate(text: &str) -> String {
-    resolve(&state().table, text, None)
+    resolve_ref(&state().table, text, None).to_owned()
 }
 
 /// `text` in the language in use, as it is: English when no catalog has it. `text` is a string literal, so that
@@ -304,7 +309,7 @@ pub fn tr(text: &str) -> String {
 /// and `{0}`, `{1}` the one at that place, so a translation may reorder them; `{{` and `}}` are braces. The macro
 /// [`crate::tr!`] spares the slice.
 pub fn trf(text: &str, args: &[&dyn Display]) -> String {
-    fill(&translate(text), None, args)
+    fill_translated(text, None, args)
 }
 
 /// A counted string in the form the language has for `count`, with `{n}` as the count in the language's digit
@@ -315,8 +320,7 @@ pub fn trn(text: &str, count: i64) -> String {
 
 /// [`trn`] with other placeholders beside `{n}`: `trnf("{n} clips in {}", 3, &[&folder])`.
 pub fn trnf(text: &str, count: i64, args: &[&dyn Display]) -> String {
-    let form = resolve(&state().table, text, Some(count));
-    fill(&form, Some(&format_int(count)), args)
+    fill_translated(text, Some(count), args)
 }
 
 /// [`tr`], or with arguments [`trf`]: `tr!("Save")`, `tr!("Moved {} to {}", name, folder)`.
@@ -349,8 +353,10 @@ macro_rules! trn {
 /// What the macros expand to.
 #[doc(hidden)]
 pub fn fill_translated(text: &str, count: Option<i64>, args: &[&dyn Display]) -> String {
-    let form = resolve(&state().table, text, count);
-    fill(&form, count.map(format_int).as_deref(), args)
+    let state = state();
+    let form = resolve_ref(&state.table, text, count);
+    let formatted_count = count.map(|n| format_int_with(n, &state.numbers.group));
+    fill(form, formatted_count.as_deref(), args)
 }
 
 /// Fills the placeholders of `template`. One that names nothing given (`{3}` of two arguments, `{n}` without a
@@ -369,25 +375,38 @@ fn fill(template: &str, count: Option<&str>, args: &[&dyn Display]) -> String {
             continue;
         }
         let name = (brace == "{").then(|| rest.find('}')).flatten().map(|end| &rest[..end]);
-        let value = match name {
+        let wrote = match name {
             Some("") => {
                 next += 1;
-                args.get(next - 1).map(|arg| arg.to_string())
+                if let Some(arg) = args.get(next - 1) {
+                    let _ = write!(filled, "{arg}");
+                    true
+                } else {
+                    false
+                }
             }
-            Some("n") => count.map(str::to_owned),
-            Some(index) => index
-                .parse::<usize>()
-                .ok()
-                .and_then(|index| args.get(index))
-                .map(|arg| arg.to_string()),
-            None => None,
+            Some("n") => {
+                if let Some(count) = count {
+                    filled.push_str(count);
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(index) => {
+                if let Some(arg) = index.parse::<usize>().ok().and_then(|index| args.get(index)) {
+                    let _ = write!(filled, "{arg}");
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
         };
-        match (name, value) {
-            (Some(name), Some(value)) => {
-                filled.push_str(&value);
-                rest = &rest[name.len() + 1..];
-            }
-            _ => filled.push_str(brace),
+        if wrote && let Some(name) = name {
+            rest = &rest[name.len() + 1..];
+        } else {
+            filled.push_str(brace);
         }
     }
     filled.push_str(rest);
@@ -538,7 +557,9 @@ impl State {
                 })
             })
             .unwrap_or_else(Numbers::english);
-        (self.time_short_format, self.day_month_format) = derived_formats(self.locale.as_ref());
+        let (time_short, day_month) = derived_formats(self.locale.as_ref());
+        self.time_short_format = libc_locale::PreparedFormat::new(time_short);
+        self.day_month_format = libc_locale::PreparedFormat::new(day_month);
     }
 }
 
@@ -564,7 +585,7 @@ pub fn set_language(code: &str) {
     change(|state| state.take_up(code));
     apply_direction();
     let listeners: Vec<Listener> = LISTENERS
-        .try_with(|listeners| listeners.borrow().iter().map(|(_, f)| f.clone()).collect())
+        .try_with(|listeners| listeners.borrow().values().cloned().collect())
         .unwrap_or_default();
     for listener in listeners {
         listener();
@@ -628,7 +649,7 @@ type Listener = Rc<dyn Fn()>;
 
 thread_local! {
     /// What runs after a switch, each with the id it is removed by. On the main thread, where a switch happens.
-    static LISTENERS: RefCell<Vec<(u64, Listener)>> = const { RefCell::new(Vec::new()) };
+    static LISTENERS: RefCell<BTreeMap<u64, Listener>> = const { RefCell::new(BTreeMap::new()) };
     static NEXT_LISTENER: Cell<u64> = const { Cell::new(0) };
     static CURRENT: RefCell<Option<Rc<Translator>>> = const { RefCell::new(None) };
 }
@@ -644,7 +665,7 @@ pub fn connect_changed(f: impl Fn() + 'static) -> ChangeHandler {
     let id = NEXT_LISTENER
         .try_with(|next| next.replace(next.get() + 1))
         .unwrap_or(u64::MAX);
-    let _ = LISTENERS.try_with(|listeners| listeners.borrow_mut().push((id, Rc::new(f))));
+    let _ = LISTENERS.try_with(|listeners| listeners.borrow_mut().insert(id, Rc::new(f)));
     ChangeHandler(id)
 }
 
@@ -652,13 +673,9 @@ pub fn connect_changed(f: impl Fn() + 'static) -> ChangeHandler {
 /// as the process ends, the thread's listeners are dropped with the thread, and a widget one of them held may be
 /// destroyed then, after this thread's state is gone. There is nothing left to stop by then, and nothing is done.
 pub fn disconnect(handler: ChangeHandler) {
-    // The listener is dropped after the list is let go: what it held (a widget) may be destroyed as it goes, and its
+    // The listener is dropped after the map is let go: what it held (a widget) may be destroyed as it goes, and its
     // destroy handler come back here.
-    let removed = LISTENERS.try_with(|listeners| {
-        let mut listeners = listeners.try_borrow_mut().ok()?;
-        let at = listeners.iter().position(|(id, _)| *id == handler.0)?;
-        Some(listeners.remove(at))
-    });
+    let removed = LISTENERS.try_with(|listeners| listeners.try_borrow_mut().ok()?.remove(&handler.0));
     drop(removed);
 }
 
@@ -730,11 +747,27 @@ struct Slot {
 }
 
 thread_local! {
-    /// The bindings of [`bind_slot`], by the widget's address and the slot's name. An address is only ever a live
-    /// widget's: a binding is taken out as its widget is destroyed, before the address can be another's.
-    static SLOTS: RefCell<HashMap<(usize, String), Slot>> = RefCell::new(HashMap::new());
+    /// The bindings of [`bind_slot`], by the widget's address. An address is only ever a live widget's: a binding is
+    /// taken out as its widget is destroyed, before the address can be another's.
+    static SLOTS: RefCell<HashMap<usize, Vec<(String, Slot)>>> = RefCell::new(HashMap::new());
     /// How deep in a binding's own write this thread is, for the `notify` handlers that tell it from the app's.
     static WRITING: Cell<u32> = const { Cell::new(0) };
+}
+
+fn take_slot(widget_key: usize, slot_name: &str) -> Option<Slot> {
+    SLOTS
+        .try_with(|slots| {
+            let mut slots = slots.try_borrow_mut().ok()?;
+            let list = slots.get_mut(&widget_key)?;
+            let at = list.iter().position(|(name, _)| name == slot_name)?;
+            let (_, slot) = list.swap_remove(at);
+            if list.is_empty() {
+                slots.remove(&widget_key);
+            }
+            Some(slot)
+        })
+        .ok()
+        .flatten()
 }
 
 /// Runs `set` now and after each switch of language, for as long as `widget` lives, as the binding called `slot` of
@@ -751,42 +784,40 @@ pub(crate) fn bind_slot(widget: &gtk::Widget, slot: &str, properties: &[&str], s
         move || write(&*set)
     })
     .0;
-    let key = (widget.as_ptr() as usize, slot.to_owned());
-    let mut handlers = Vec::new();
+    let widget_key = widget.as_ptr() as usize;
+    let slot_name = slot.to_owned();
+    let mut handlers = Vec::with_capacity(1 + properties.len());
     {
-        let key = key.clone();
+        let slot_name = slot_name.clone();
         handlers.push(widget.connect_destroy(move |_| {
             // The signal handlers go with the widget; only the listener is left to stop.
-            let slot = SLOTS
-                .try_with(|slots| slots.try_borrow_mut().ok()?.remove(&key))
-                .ok()
-                .flatten();
-            if let Some(slot) = slot {
+            if let Some(slot) = take_slot(widget_key, &slot_name) {
                 disconnect(ChangeHandler(slot.listener));
             }
         }));
     }
     for property in properties {
-        let (widget_key, slot) = (key.0, slot.to_owned());
+        let slot_name = slot_name.clone();
         handlers.push(widget.connect_notify_local(Some(property), move |widget, _| {
             if WRITING.try_with(Cell::get).unwrap_or(0) == 0 && widget.as_ptr() as usize == widget_key {
-                unbind_slot(widget, &slot);
+                unbind_slot(widget, &slot_name);
             }
         }));
     }
-    let _ = SLOTS.try_with(|slots| slots.borrow_mut().insert(key, Slot { listener, handlers }));
+    let _ = SLOTS.try_with(|slots| {
+        slots
+            .borrow_mut()
+            .entry(widget_key)
+            .or_default()
+            .push((slot_name, Slot { listener, handlers }));
+    });
 }
 
 /// Ends the binding called `slot` of `widget`, if it has one: what a plain setter does, so that the text it sets is
 /// not written over at the next switch of language.
 pub(crate) fn unbind_slot(widget: &gtk::Widget, slot: &str) {
-    let key = (widget.as_ptr() as usize, slot.to_owned());
     // Taken out before anything is stopped: disconnecting drops closures, which may come back here.
-    let removed = SLOTS
-        .try_with(|slots| slots.try_borrow_mut().ok()?.remove(&key))
-        .ok()
-        .flatten();
-    if let Some(slot) = removed {
+    if let Some(slot) = take_slot(widget.as_ptr() as usize, slot) {
         for handler in slot.handlers {
             widget.disconnect(handler);
         }
@@ -810,7 +841,7 @@ fn write(set: &dyn Fn()) {
 /// How many listeners of the language there are: what a test counts to see that a setter replaces its binding.
 #[cfg(test)]
 pub(crate) fn listener_count() -> usize {
-    LISTENERS.with_borrow(Vec::len)
+    LISTENERS.with_borrow(BTreeMap::len)
 }
 
 /// A language switch is one rename; the wait gathers the events of a first pick, which makes a directory and then
@@ -941,11 +972,38 @@ impl Drop for Translator {
 /// Where that locale is missing the digits are not grouped at all, rather than grouped as another language would.
 /// Digits are always in threes (India's lakh grouping is not followed) and always Western, as Omarchy's own are.
 pub fn format_int(value: i64) -> String {
-    let state = state();
-    let mut text = group_digits(&value.unsigned_abs().to_string(), &state.numbers.group);
-    if value < 0 {
-        text.insert(0, '-');
+    format_int_with(value, &state().numbers.group)
+}
+
+fn format_int_with(value: i64, sep: &str) -> String {
+    let mut buf = [0u8; 20];
+    let mut n = value.unsigned_abs();
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
     }
+    // SAFETY: `buf[pos..]` contains only ASCII digits.
+    let digits = unsafe { std::str::from_utf8_unchecked(&buf[pos..]) };
+    let negative = value < 0;
+    if sep.is_empty() || digits.len() <= 3 {
+        let mut text = String::with_capacity(digits.len() + usize::from(negative));
+        if negative {
+            text.push('-');
+        }
+        text.push_str(digits);
+        return text;
+    }
+    let groups = (digits.len() - 1) / 3;
+    let mut text = String::with_capacity(digits.len() + groups * sep.len() + usize::from(negative));
+    if negative {
+        text.push('-');
+    }
+    write_grouped(&mut text, digits, sep);
     text
 }
 
@@ -959,27 +1017,35 @@ pub fn format_number(value: f64, decimals: usize) -> String {
         return format!("{value}");
     }
     let state = state();
-    let mut text = group_digits(whole, &state.numbers.group);
+    let sep = &state.numbers.group;
+    let negative = value < 0.0 && plain.bytes().any(|b| (b'1'..=b'9').contains(&b));
+    let mut text = String::with_capacity(plain.len() + (whole.len() / 3) * sep.len() + state.numbers.decimal.len() + 1);
+    if negative {
+        text.push('-');
+    }
+    write_grouped(&mut text, whole, sep);
     if !fraction.is_empty() {
         text.push_str(&state.numbers.decimal);
         text.push_str(fraction);
     }
-    // Nothing that rounds to zero is negative.
-    if value < 0.0 && plain.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
-        text.insert(0, '-');
-    }
     text
 }
 
-fn group_digits(digits: &str, separator: &str) -> String {
-    let mut text = String::with_capacity(digits.len() * 2);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            text.push_str(separator);
-        }
-        text.push(digit);
+fn write_grouped(text: &mut String, digits: &str, separator: &str) {
+    if separator.is_empty() || digits.len() <= 3 {
+        text.push_str(digits);
+        return;
     }
-    text
+    let lead = match digits.len() % 3 {
+        0 => 3,
+        rem => rem,
+    };
+    text.push_str(&digits[..lead]);
+    for chunk in digits.as_bytes()[lead..].as_chunks::<3>().0 {
+        text.push_str(separator);
+        // SAFETY: `digits` is ASCII.
+        text.push_str(unsafe { std::str::from_utf8_unchecked(chunk) });
+    }
 }
 
 /// A date and time in the language, by a `strftime` format: `"%x"` is the language's own short date, `"%X"` its
@@ -1002,6 +1068,15 @@ fn format_with(state: &State, when: &glib::DateTime, format: &str) -> String {
         .unwrap_or_default()
 }
 
+fn format_prepared(state: &State, when: &glib::DateTime, format: &libc_locale::PreparedFormat) -> String {
+    state
+        .locale
+        .as_ref()
+        .and_then(|locale| locale.format_prepared(when, format))
+        .or_else(|| when.format(format.as_str()).ok().map(Into::into))
+        .unwrap_or_default()
+}
+
 /// A date as the language writes one in short: [`format_datetime`] with `"%x"`.
 pub fn format_date(when: &glib::DateTime) -> String {
     format_datetime(when, "%x")
@@ -1020,7 +1095,7 @@ pub fn format_time(when: &glib::DateTime) -> String {
 /// Linux it is always 24 hours.
 pub fn format_time_short(when: &glib::DateTime) -> String {
     let state = state();
-    format_with(&state, when, &state.time_short_format)
+    format_prepared(&state, when, &state.time_short_format)
 }
 
 /// A day of the year with no year, the month by name, as the language writes it beside the day: `March 14` in
@@ -1033,7 +1108,7 @@ pub fn format_time_short(when: &glib::DateTime) -> String {
 /// are [`format_datetime`]'s: where the language's locale is missing it is the app's own.
 pub fn format_day_month(when: &glib::DateTime) -> String {
     let state = state();
-    format_with(&state, when, &state.day_month_format)
+    format_prepared(&state, when, &state.day_month_format)
 }
 
 /// One piece of a `strftime` format: a conversion (`%e`, `%-d`, `%OB`) or the text between them.
@@ -1179,6 +1254,76 @@ mod libc_locale {
     const D_FMT: c_int = 0x20029;
     const DATE_FMT: c_int = 0x2006C;
 
+    #[derive(Clone, Copy)]
+    struct FormatNeeds {
+        tz: bool,
+        extra_cal: bool,
+        hms: bool,
+        ymd: bool,
+    }
+
+    fn scan_format(fmt_bytes: &[u8]) -> FormatNeeds {
+        let mut needs = FormatNeeds {
+            tz: false,
+            extra_cal: false,
+            hms: false,
+            ymd: false,
+        };
+        let mut i = 0;
+        while i < fmt_bytes.len() {
+            if fmt_bytes[i] == b'%' {
+                i += 1;
+                while i < fmt_bytes.len() && b"-_0^#EO".contains(&fmt_bytes[i]) {
+                    i += 1;
+                }
+                if i < fmt_bytes.len() {
+                    match fmt_bytes[i] {
+                        b'%' | b'n' | b't' => {}
+                        b'Y' | b'y' | b'C' | b'm' | b'b' | b'B' | b'h' | b'd' | b'e' | b'D' | b'F' => {
+                            needs.ymd = true;
+                        }
+                        b'H' | b'I' | b'k' | b'l' | b'M' | b'S' | b'p' | b'P' | b'R' | b'T' | b'r' => {
+                            needs.hms = true;
+                        }
+                        b'a' | b'A' | b'u' | b'w' | b'W' | b'U' | b'V' | b'G' | b'g' | b'j' => {
+                            needs.ymd = true;
+                            needs.extra_cal = true;
+                        }
+                        _ => {
+                            needs.ymd = true;
+                            needs.hms = true;
+                            needs.extra_cal = true;
+                            needs.tz = true;
+                        }
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        needs
+    }
+
+    /// A `strftime` format pre-converted to a C string with its needed `Tm` fields scanned once at language switch.
+    pub struct PreparedFormat {
+        raw: String,
+        cstr: Option<CString>,
+        needs: FormatNeeds,
+    }
+
+    impl PreparedFormat {
+        pub fn new(raw: String) -> Self {
+            let needs = scan_format(raw.as_bytes());
+            let cstr = CString::new(raw.as_bytes()).ok();
+            Self { raw, cstr, needs }
+        }
+
+        pub fn as_str(&self) -> &str {
+            &self.raw
+        }
+    }
+
     /// A locale of the C library's, freed when dropped.
     pub struct Locale(*mut c_void);
 
@@ -1233,26 +1378,79 @@ mod libc_locale {
         }
 
         pub fn format(&self, when: &glib::DateTime, format: &str) -> Option<String> {
-            let format = CString::new(format).ok()?;
-            let zone = CString::new(when.timezone_abbreviation().as_str()).ok()?;
-            let time = Tm {
-                sec: when.second(),
-                min: when.minute(),
-                hour: when.hour(),
-                mday: when.day_of_month(),
-                mon: when.month() - 1,
-                year: when.year() - 1900,
+            let fmt_bytes = format.as_bytes();
+            if fmt_bytes.contains(&0) {
+                return None;
+            }
+            let mut fmt_stack = [0u8; 128];
+            let fmt_heap;
+            let fmt_ptr = if fmt_bytes.len() < fmt_stack.len() {
+                fmt_stack[..fmt_bytes.len()].copy_from_slice(fmt_bytes);
+                fmt_stack.as_ptr().cast()
+            } else {
+                fmt_heap = CString::new(fmt_bytes).ok()?;
+                fmt_heap.as_ptr()
+            };
+            self.format_raw(when, fmt_ptr, scan_format(fmt_bytes))
+        }
+
+        pub fn format_prepared(&self, when: &glib::DateTime, format: &PreparedFormat) -> Option<String> {
+            self.format_raw(when, format.cstr.as_ref()?.as_ptr(), format.needs)
+        }
+
+        fn format_raw(&self, when: &glib::DateTime, fmt_ptr: *const c_char, needs: FormatNeeds) -> Option<String> {
+            let mut zone_stack = [0u8; 64];
+            let zone_heap;
+            let (isdst, gmtoff, zone_ptr) = if needs.tz {
+                let abbr = when.timezone_abbreviation();
+                let zbytes = abbr.as_bytes();
+                let ptr = if zbytes.contains(&0) {
+                    return None;
+                } else if zbytes.len() < zone_stack.len() {
+                    zone_stack[..zbytes.len()].copy_from_slice(zbytes);
+                    zone_stack.as_ptr().cast()
+                } else {
+                    zone_heap = CString::new(zbytes).ok()?;
+                    zone_heap.as_ptr()
+                };
+                (
+                    c_int::from(when.is_daylight_savings()),
+                    when.utc_offset().as_seconds() as c_long,
+                    ptr,
+                )
+            } else {
+                (0, 0, c"".as_ptr())
+            };
+
+            let (year, month, day) = if needs.ymd { when.ymd() } else { (1900, 1, 1) };
+            let (hour, min, sec) = if needs.hms {
+                (when.hour(), when.minute(), when.second())
+            } else {
+                (0, 0, 0)
+            };
+            let (wday, yday) = if needs.extra_cal {
                 // glib counts Monday as 1 and Sunday as 7; C counts Sunday as 0.
-                wday: when.day_of_week() % 7,
-                yday: when.day_of_year() - 1,
-                isdst: c_int::from(when.is_daylight_savings()),
-                gmtoff: (when.utc_offset().as_seconds()) as c_long,
-                zone: zone.as_ptr(),
+                (when.day_of_week() % 7, when.day_of_year() - 1)
+            } else {
+                (0, 0)
+            };
+            let time = Tm {
+                sec,
+                min,
+                hour,
+                mday: day,
+                mon: month - 1,
+                year: year - 1900,
+                wday,
+                yday,
+                isdst,
+                gmtoff,
+                zone: zone_ptr,
             };
             let mut text = [0u8; 512];
             // SAFETY: the buffer is as long as the size given, the format and the zone are C strings that outlive the
             // call, and the locale is open. What is written is NUL-terminated and `written` bytes long.
-            let written = unsafe { strftime_l(text.as_mut_ptr().cast(), text.len(), format.as_ptr(), &time, self.0) };
+            let written = unsafe { strftime_l(text.as_mut_ptr().cast(), text.len(), fmt_ptr, &time, self.0) };
             // Nothing written is a format that came to nothing, or to more than the buffer: the caller falls back.
             (written > 0).then(|| String::from_utf8_lossy(&text[..written]).into_owned())
         }
@@ -1271,6 +1469,18 @@ mod libc_locale {
     use gtk::glib;
 
     use super::Numbers;
+
+    pub struct PreparedFormat(String);
+
+    impl PreparedFormat {
+        pub fn new(raw: String) -> Self {
+            Self(raw)
+        }
+
+        pub fn as_str(&self) -> &str {
+            &self.0
+        }
+    }
 
     pub struct Locale;
 
@@ -1292,6 +1502,10 @@ mod libc_locale {
         }
 
         pub fn format(&self, _when: &glib::DateTime, _format: &str) -> Option<String> {
+            None
+        }
+
+        pub fn format_prepared(&self, _when: &glib::DateTime, _format: &PreparedFormat) -> Option<String> {
             None
         }
     }
@@ -1693,7 +1907,7 @@ mod tests {
             }
         }
         let ended = std::thread::spawn(|| {
-            let count = || LISTENERS.with_borrow(Vec::len);
+            let count = || LISTENERS.with_borrow(BTreeMap::len);
             // While the thread runs: stopping the first drops what stops the second.
             let second = connect_changed(|| {});
             let anchor = StopsOnDrop(Cell::new(Some(second)));

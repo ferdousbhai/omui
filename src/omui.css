@@ -402,8 +402,10 @@ dropdown popover .dropdown-searchbar {
 
 /* ------------------------------------------------------------------------------------------- lists and popovers -- */
 list, listview, flowbox, gridview, columnview { background: transparent; color: @om_text; }
-/* Every row gets omui's hover and selection in place of the built-in theme's. Padding is the row kind's own. */
-list > row, listview > row { border-radius: var(--om-radius-small); transition: background-color 160ms ease-out; }
+/* Every row gets omui's hover and selection in place of the built-in theme's. Padding is the row kind's own.
+   Virtualised list views recycle rows during scrolling, so they skip the hover fade that would ghost across items. */
+list > row, listview > row { border-radius: var(--om-radius-small); }
+list > row { transition: background-color 160ms ease-out; }
 list > row.activatable:hover, listview > row.activatable:hover { background: alpha(@om_text, 0.06); }
 flowbox > flowboxchild, gridview > child { border-radius: var(--om-radius); }
 list > row:selected, list > row:selected:hover, listview > row:selected, listview > row:selected:hover,

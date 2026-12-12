@@ -8,7 +8,11 @@
 //! one [`Group`] to the next. A row that carries a control (an entry, a switch, a drop-down) is not a stop itself:
 //! the control is, and a click anywhere on the row goes to it.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 use gtk::{gdk, glib, prelude::*};
 
@@ -338,28 +342,34 @@ impl Row {
     /// Runs `f` when the row is clicked, or Enter or Space is pressed on it. The row becomes activatable.
     pub fn connect_activated(&self, f: impl Fn() + 'static) {
         self.widget.set_activatable(true);
-        // A list box reports an activated row on the list, so the handler goes on whichever list the row is in.
-        let on_list: RefCell<Option<(glib::WeakRef<gtk::ListBox>, glib::SignalHandlerId)>> = RefCell::new(None);
-        let f = Rc::new(f);
-        let follow = move |row: &gtk::ListBoxRow| {
-            if let Some((list, handler)) = on_list.take()
-                && let Some(list) = list.upgrade()
-            {
-                list.disconnect(handler);
-            }
-            let Some(list) = row.parent().and_downcast::<gtk::ListBox>() else {
-                return;
-            };
-            let (row, f) = (row.downgrade(), f.clone());
-            let handler = list.connect_row_activated(move |_, activated| {
-                if row.upgrade().as_ref() == Some(activated) {
-                    f();
+        // A list box reports an activated row on the list; share one dispatcher per list for O(1) dispatch.
+        let id = next_activation_id();
+        let on_list: Rc<RefCell<Option<glib::WeakRef<gtk::ListBox>>>> = Rc::default();
+        let f: Rc<dyn Fn()> = Rc::new(f);
+        let row_key = self.widget.as_ptr() as usize;
+        let unregister = {
+            let on_list = on_list.clone();
+            move || {
+                if let Some(list) = on_list.take().and_then(|list| list.upgrade()) {
+                    unregister_row_activated(&list, row_key, id);
                 }
-            });
-            on_list.replace(Some((list.downgrade(), handler)));
+            }
+        };
+        let follow = {
+            let on_list = on_list.clone();
+            let unregister = unregister.clone();
+            move |row: &gtk::ListBoxRow| {
+                unregister();
+                let Some(list) = row.parent().and_downcast::<gtk::ListBox>() else {
+                    return;
+                };
+                register_row_activated(&list, row_key, id, f.clone());
+                on_list.replace(Some(list.downgrade()));
+            }
         };
         follow(&self.widget);
         self.widget.connect_parent_notify(follow);
+        self.widget.connect_destroy(move |_| unregister());
     }
 
     /// A row whose control is where the keyboard stops, with a click anywhere on the row going to it. The row's title
@@ -631,16 +641,79 @@ impl ExpanderRow {
     }
 }
 
+const ROW_ACTIVATED_KEY: &str = "omui-row-activated-map";
+
+type ActivatedMap = Rc<RefCell<HashMap<usize, Vec<(u64, Rc<dyn Fn()>)>>>>;
+
+thread_local! {
+    static NEXT_ACTIVATION_ID: Cell<u64> = const { Cell::new(0) };
+}
+
+fn next_activation_id() -> u64 {
+    NEXT_ACTIVATION_ID
+        .try_with(|next| next.replace(next.get() + 1))
+        .unwrap_or(u64::MAX)
+}
+
+fn register_row_activated(list: &gtk::ListBox, row_key: usize, id: u64, f: Rc<dyn Fn()>) {
+    // SAFETY: `ROW_ACTIVATED_KEY` is private to this module and only ever holds `ActivatedMap`.
+    let map = if let Some(existing) = unsafe { list.data::<ActivatedMap>(ROW_ACTIVATED_KEY) } {
+        unsafe { existing.as_ref().clone() }
+    } else {
+        let map: ActivatedMap = Rc::default();
+        unsafe { list.set_data(ROW_ACTIVATED_KEY, map.clone()) };
+        let dispatch = map.clone();
+        list.connect_row_activated(move |_, activated| {
+            let key = activated.as_ptr() as usize;
+            let handlers: Vec<Rc<dyn Fn()>> = dispatch
+                .borrow()
+                .get(&key)
+                .map(|list| list.iter().map(|(_, f)| f.clone()).collect())
+                .unwrap_or_default();
+            for handler in handlers {
+                handler();
+            }
+        });
+        map
+    };
+    map.borrow_mut().entry(row_key).or_default().push((id, f));
+}
+
+fn unregister_row_activated(list: &gtk::ListBox, row_key: usize, id: u64) {
+    // SAFETY: as in `register_row_activated`.
+    let Some(existing) = (unsafe { list.data::<ActivatedMap>(ROW_ACTIVATED_KEY) }) else {
+        return;
+    };
+    let map = unsafe { existing.as_ref().clone() };
+    let mut entries = map.borrow_mut();
+    if let Some(handlers) = entries.get_mut(&row_key) {
+        handlers.retain(|(entry_id, _)| *entry_id != id);
+        if handlers.is_empty() {
+            entries.remove(&row_key);
+        }
+    }
+}
+
 fn show_row_title(widget: &gtk::ListBoxRow, label: &gtk::Label, title: &str) {
-    label.set_label(title);
-    label.set_visible(!title.is_empty());
-    widget.update_property(&[gtk::accessible::Property::Label(title)]);
+    if label.label().as_str() != title {
+        label.set_label(title);
+        widget.update_property(&[gtk::accessible::Property::Label(title)]);
+    }
+    let visible = !title.is_empty();
+    if label.get_visible() != visible {
+        label.set_visible(visible);
+    }
 }
 
 fn show_row_subtitle(widget: &gtk::ListBoxRow, label: &gtk::Label, subtitle: &str) {
-    label.set_label(subtitle);
-    label.set_visible(!subtitle.is_empty());
-    widget.update_property(&[gtk::accessible::Property::Description(subtitle)]);
+    if label.label().as_str() != subtitle {
+        label.set_label(subtitle);
+        widget.update_property(&[gtk::accessible::Property::Description(subtitle)]);
+    }
+    let visible = !subtitle.is_empty();
+    if label.get_visible() != visible {
+        label.set_visible(visible);
+    }
 }
 
 /// Runs `set` with `text` translated, now and after each switch of language, for as long as `anchor` lives, as the

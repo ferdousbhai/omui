@@ -202,6 +202,7 @@ fn write_quoted(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
 /// Reads one JSON value, which must be the whole of `source`. The error says where reading stopped.
 pub fn parse(source: &str) -> Result<Value, String> {
     let mut reader = Reader {
+        source,
         bytes: source.as_bytes(),
         at: 0,
         depth: 0,
@@ -218,6 +219,7 @@ pub fn parse(source: &str) -> Result<Value, String> {
 const MAX_DEPTH: usize = 64;
 
 struct Reader<'a> {
+    source: &'a str,
     bytes: &'a [u8],
     at: usize,
     depth: usize,
@@ -350,51 +352,70 @@ impl Reader<'_> {
 
     fn string(&mut self) -> Result<String, String> {
         self.at += 1;
-        let mut text = Vec::new();
+        let start = self.at;
+        while let Some(&byte) = self.bytes.get(self.at) {
+            if byte == b'"' {
+                let text = self.source[start..self.at].to_owned();
+                self.at += 1;
+                return Ok(text);
+            }
+            if byte == b'\\' {
+                break;
+            }
+            self.at += 1;
+        }
+        if self.at >= self.bytes.len() {
+            return Err(self.error("the text ends inside a string"));
+        }
+        // Slow path: seed with the unescaped prefix we already scanned.
+        let mut text = String::from(&self.source[start..self.at]);
         loop {
+            let chunk = self.at;
+            while let Some(&byte) = self.bytes.get(self.at) {
+                if byte == b'"' || byte == b'\\' {
+                    break;
+                }
+                self.at += 1;
+            }
             let Some(&byte) = self.bytes.get(self.at) else {
                 return Err(self.error("the text ends inside a string"));
             };
+            text.push_str(&self.source[chunk..self.at]);
             self.at += 1;
-            match byte {
-                b'"' => break,
-                b'\\' => {
-                    let Some(&escaped) = self.bytes.get(self.at) else {
-                        return Err(self.error("the text ends inside a string"));
-                    };
-                    self.at += 1;
-                    let character = match escaped {
-                        b'"' | b'\\' | b'/' => char::from(escaped),
-                        b'n' => '\n',
-                        b't' => '\t',
-                        b'r' => '\r',
-                        b'b' => '\u{8}',
-                        b'f' => '\u{c}',
-                        b'u' => {
-                            let mut code = self.unit()?;
-                            // A character outside the first plane is written as two escapes, a surrogate pair.
-                            if (0xd800..0xdc00).contains(&code) && self.bytes[self.at..].starts_with(b"\\u") {
-                                let saved = self.at;
-                                self.at += 2;
-                                let low = self.unit()?;
-                                if (0xdc00..0xe000).contains(&low) {
-                                    code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-                                } else {
-                                    // A lone high surrogate followed by an ordinary escape leaves the next escape intact.
-                                    self.at = saved;
-                                }
-                            }
-                            char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER)
-                        }
-                        _ => return Err(self.error("an unknown escape")),
-                    };
-                    text.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
-                }
-                _ => text.push(byte),
+            if byte == b'"' {
+                return Ok(text);
             }
+            let Some(&escaped) = self.bytes.get(self.at) else {
+                return Err(self.error("the text ends inside a string"));
+            };
+            self.at += 1;
+            let character = match escaped {
+                b'"' | b'\\' | b'/' => char::from(escaped),
+                b'n' => '\n',
+                b't' => '\t',
+                b'r' => '\r',
+                b'b' => '\u{8}',
+                b'f' => '\u{c}',
+                b'u' => {
+                    let mut code = self.unit()?;
+                    // A character outside the first plane is written as two escapes, a surrogate pair.
+                    if (0xd800..0xdc00).contains(&code) && self.bytes[self.at..].starts_with(b"\\u") {
+                        let saved = self.at;
+                        self.at += 2;
+                        let low = self.unit()?;
+                        if (0xdc00..0xe000).contains(&low) {
+                            code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                        } else {
+                            // A lone high surrogate followed by an ordinary escape leaves the next escape intact.
+                            self.at = saved;
+                        }
+                    }
+                    char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER)
+                }
+                _ => return Err(self.error("an unknown escape")),
+            };
+            text.push(character);
         }
-        // The source was a string and escapes add whole characters, so the bytes between two quotes are one too.
-        String::from_utf8(text).map_err(|_| self.error("a string that is not UTF-8"))
     }
 }
 

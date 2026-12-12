@@ -36,6 +36,7 @@ fn with_gtk() {
     a_translated_setter_replaces_its_earlier_binding();
     a_confirmation_with_a_name_follows_a_switch_of_language();
     every_window_is_named_by_the_apps_short_name();
+    activated_rows_dispatch_and_follow_reparenting();
     #[cfg(feature = "qa")]
     qa_selects_a_list_views_item_through_its_model();
     #[cfg(feature = "qa")]
@@ -53,6 +54,45 @@ fn with_gtk() {
 
 fn wrapping(text: &str) -> gtk::Label {
     gtk::Label::builder().label(text).wrap(true).build()
+}
+
+fn activated_rows_dispatch_and_follow_reparenting() {
+    let window = gtk::Window::new();
+    let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let first_list = gtk::ListBox::new();
+    let second_list = gtk::ListBox::new();
+    holder.append(&first_list);
+    holder.append(&second_list);
+    window.set_child(Some(&holder));
+    let a = crate::Row::new("A", "");
+    let b = crate::Row::new("B", "");
+    let fired = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    a.connect_activated({
+        let fired = fired.clone();
+        move || fired.borrow_mut().push("a1")
+    });
+    a.connect_activated({
+        let fired = fired.clone();
+        move || fired.borrow_mut().push("a2")
+    });
+    b.connect_activated({
+        let fired = fired.clone();
+        move || fired.borrow_mut().push("b")
+    });
+    first_list.append(&a.widget);
+    first_list.append(&b.widget);
+    a.widget.emit_by_name::<()>("activate", &[]);
+    b.widget.emit_by_name::<()>("activate", &[]);
+    assert_eq!(*fired.borrow(), ["a1", "a2", "b"]);
+
+    // Reparenting moves the registration to the new list and drops it from the old one.
+    first_list.remove(&a.widget);
+    second_list.append(&a.widget);
+    fired.borrow_mut().clear();
+    a.widget.emit_by_name::<()>("activate", &[]);
+    assert_eq!(*fired.borrow(), ["a1", "a2"]);
+    b.widget.emit_by_name::<()>("activate", &[]);
+    assert_eq!(*fired.borrow(), ["a1", "a2", "b"]);
 }
 
 fn a_split_needs_as_little_height_at_any_width() {

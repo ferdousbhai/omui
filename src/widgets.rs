@@ -206,7 +206,9 @@ impl Banner {
     }
 
     pub fn set_title(&self, title: &str) {
-        self.title.set_label(title);
+        if self.title.label().as_str() != title {
+            self.title.set_label(title);
+        }
     }
 
     /// An icon before the title, tinted by `class` (`accent`, `warning`, `error`, `success`; the text's colour when
@@ -315,14 +317,21 @@ impl EmptyState {
     }
 
     pub fn set_title(&self, title: &str) {
-        self.title.set_label(title);
-        self.widget.update_property(&[gtk::accessible::Property::Label(title)]);
+        if self.title.label().as_str() != title {
+            self.title.set_label(title);
+            self.widget.update_property(&[gtk::accessible::Property::Label(title)]);
+        }
     }
 
     /// An empty description takes no space.
     pub fn set_description(&self, description: &str) {
-        self.description.set_label(description);
-        self.description.set_visible(!description.is_empty());
+        if self.description.label().as_str() != description {
+            self.description.set_label(description);
+        }
+        let visible = !description.is_empty();
+        if self.description.get_visible() != visible {
+            self.description.set_visible(visible);
+        }
     }
 }
 
