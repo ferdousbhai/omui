@@ -181,7 +181,7 @@ headerbar {
   padding: 0 8px;
 }
 
-headerbar > windowhandle > box { border-spacing: 6px; min-height: 44px; }
+headerbar > windowhandle > box { border-spacing: 4px; min-height: 44px; }
 headerbar .title { font-weight: 600; }
 /* The built-in theme dims this, a placeholder and .dim-label by opacity; here the dim colour is the whole of it. */
 headerbar .subtitle { color: @om_dim_text; font-size: 0.82em; opacity: 1; }
@@ -265,9 +265,9 @@ button.flat:active, button.flat:checked, button.header-action:active, button.hea
 }
 button.flat:disabled, button.header-action:disabled { background: transparent; border-color: transparent; }
 
-button.header-action { min-width: 28px; padding: 4px; }
+button.header-action { min-width: 24px; padding: 4px; }
 /* A menu button that is an icon is as wide as an icon button; without a frame it is one in a header bar. */
-menubutton > button.image-button { min-width: 28px; padding: 4px; }
+menubutton > button.image-button { min-width: 24px; padding: 4px; }
 button.pill { border-radius: 999px; padding: 4px 18px; }
 button.circular { border-radius: 999px; min-width: 28px; padding: 4px; }
 
