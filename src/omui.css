@@ -57,11 +57,13 @@ separator { background: alpha(@om_text, 0.07); min-height: 1px; min-width: 1px; 
 paned > separator {
   background: transparent;
   background-image: linear-gradient(alpha(@om_text, 0.07), alpha(@om_text, 0.07));
-  background-position: center;
+  background-position: 0 0;
   background-repeat: no-repeat;
   background-size: 1px 100%;
+  margin: 0;
   min-height: 1px;
   min-width: 1px;
+  padding: 0;
 }
 paned.vertical > separator { background-size: 100% 1px; }
 
@@ -225,14 +227,14 @@ button > box { border-spacing: 6px; }
 button.suggested-action {
   background: @om_accent;
   border-color: transparent;
-  box-shadow: 0 2px 10px alpha(@om_accent, 0.24);
+  box-shadow: none;
   color: @om_accent_fg;
   font-weight: 600;
 }
 button.suggested-action:hover {
   background: mix(@om_accent, @om_accent_fg, 0.08);
   border-color: transparent;
-  box-shadow: 0 2px 16px alpha(@om_accent, 0.36);
+  box-shadow: none;
 }
 button.suggested-action:active { background: mix(@om_accent, @om_accent_fg, 0.16); border-color: transparent; }
 
@@ -460,7 +462,6 @@ list, listview, flowbox, gridview, columnview { background: transparent; color: 
 /* Every row gets omui's hover and selection in place of the built-in theme's. Padding is the row kind's own.
    Virtualised list views recycle rows during scrolling, so they skip the hover fade that would ghost across items. */
 list > row, listview > row { border-radius: var(--om-radius-small); }
-list > row { transition: background-color 150ms ease-out; }
 list > row.activatable:hover, listview > row.activatable:hover { background: alpha(@om_text, 0.045); }
 flowbox > flowboxchild, gridview > child { border-radius: var(--om-radius); }
 list > row:selected, list > row:selected:hover, listview > row:selected, listview > row:selected:hover,
