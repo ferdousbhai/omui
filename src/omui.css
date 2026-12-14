@@ -54,7 +54,16 @@ link, label link { color: @om_accent; text-decoration-line: none; }
 link:hover, label link:hover { text-decoration-line: underline; }
 
 separator { background: alpha(@om_text, 0.07); min-height: 1px; min-width: 1px; }
-paned > separator { background: alpha(@om_text, 0.07); background-image: none; min-height: 1px; min-width: 1px; }
+paned > separator {
+  background: transparent;
+  background-image: linear-gradient(alpha(@om_text, 0.07), alpha(@om_text, 0.07));
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: 1px 100%;
+  min-height: 1px;
+  min-width: 1px;
+}
+paned.vertical > separator { background-size: 100% 1px; }
 
 spinner { color: @om_accent; }
 
@@ -171,7 +180,7 @@ headerbar {
 }
 
 headerbar > windowhandle > box { border-spacing: 6px; min-height: 44px; }
-headerbar .title { font-weight: 600; letter-spacing: 0.01em; }
+headerbar .title { font-weight: 600; }
 /* The built-in theme dims this, a placeholder and .dim-label by opacity; here the dim colour is the whole of it. */
 headerbar .subtitle { color: @om_dim_text; font-size: 0.82em; opacity: 1; }
 
