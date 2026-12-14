@@ -759,6 +759,34 @@ impl Theme {
             let _ = writeln!(css, "@define-color om_{name} {value};");
         }
         let _ = writeln!(css, "@define-color om_accent_fg {};", on_color(&t.accent));
+        // Polarity-aware tonal planes: quiet chrome rail, airy content canvas, tactile raised cards, floating dialogs,
+        // and an adaptive shadow colour, all derived from the theme's own ground and ink.
+        let (panel, canvas, raised, elevated, shadow) = if t.light {
+            (
+                blend(&t.background, &t.text, 0.035),
+                blend(&t.background, "#ffffff", 0.52),
+                blend(&t.background, "#ffffff", 0.85),
+                blend(&t.background, "#ffffff", 0.94),
+                "rgba(0, 0, 0, 0.14)",
+            )
+        } else {
+            (
+                t.background.clone(),
+                blend(&t.background, &t.text, 0.025),
+                blend(&t.background, &t.text, 0.055),
+                blend(&t.background, &t.text, 0.09),
+                "rgba(0, 0, 0, 0.50)",
+            )
+        };
+        for (name, value) in [
+            ("panel", panel.as_str()),
+            ("canvas", canvas.as_str()),
+            ("raised", raised.as_str()),
+            ("elevated", elevated.as_str()),
+            ("shadow", shadow),
+        ] {
+            let _ = writeln!(css, "@define-color om_{name} {value};");
+        }
         for (name, value) in self.palette.colors.borrow().iter() {
             let _ = writeln!(css, "@define-color om_color_{name} {value};");
         }
