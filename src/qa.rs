@@ -586,6 +586,15 @@ impl Qa {
                 if turning {
                     glib::timeout_future(SPINNER_FADE).await;
                 }
+                // A window or root container running an arrival fade starts at opacity 0; wait until its first visible
+                // frame so `WidgetPaintable` is not asked to snapshot an invisible tree.
+                let faded = || self.window.opacity() == 0.0 || self.window.child().is_some_and(|c| c.opacity() == 0.0);
+                if faded() {
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    while faded() && Instant::now() < deadline {
+                        glib::timeout_future(Duration::from_millis(16)).await;
+                    }
+                }
                 painted(&self.window, move || crate::dev::shot(&window, &path)).await??;
                 Ok(Map::new())
             }
