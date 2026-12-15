@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "omui"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "gdk4-wayland",
  "glib-build-tools",
