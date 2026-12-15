@@ -1384,21 +1384,25 @@ mod libc_locale {
             }
             let mut fmt_stack = [0u8; 128];
             let fmt_heap;
-            let fmt_ptr = if fmt_bytes.len() < fmt_stack.len() {
+            let fmt_cstr = if fmt_bytes.len() < fmt_stack.len() {
                 fmt_stack[..fmt_bytes.len()].copy_from_slice(fmt_bytes);
-                fmt_stack.as_ptr().cast()
+                // SAFETY: `fmt_bytes` contains no NUL byte and `fmt_stack[fmt_bytes.len()]` is 0.
+                unsafe { CStr::from_bytes_with_nul_unchecked(&fmt_stack[..=fmt_bytes.len()]) }
             } else {
                 fmt_heap = CString::new(fmt_bytes).ok()?;
-                fmt_heap.as_ptr()
+                fmt_heap.as_c_str()
             };
-            self.format_raw(when, fmt_ptr, scan_format(fmt_bytes))
+            self.format_raw(when, fmt_cstr, scan_format(fmt_bytes))
         }
 
         pub fn format_prepared(&self, when: &glib::DateTime, format: &PreparedFormat) -> Option<String> {
-            self.format_raw(when, format.cstr.as_ref()?.as_ptr(), format.needs)
+            self.format_raw(when, format.cstr.as_deref()?, format.needs)
         }
 
-        fn format_raw(&self, when: &glib::DateTime, fmt_ptr: *const c_char, needs: FormatNeeds) -> Option<String> {
+        fn format_raw(&self, when: &glib::DateTime, fmt: &CStr, needs: FormatNeeds) -> Option<String> {
+            if fmt.is_empty() {
+                return Some(String::new());
+            }
             let mut zone_stack = [0u8; 64];
             let zone_heap;
             let (isdst, gmtoff, zone_ptr) = if needs.tz {
@@ -1447,12 +1451,50 @@ mod libc_locale {
                 gmtoff,
                 zone: zone_ptr,
             };
+            self.format_tm(&time, fmt)
+        }
+
+        fn format_tm(&self, time: &Tm, fmt: &CStr) -> Option<String> {
+            let fmt_bytes = fmt.to_bytes();
+            if fmt_bytes.is_empty() {
+                return Some(String::new());
+            }
             let mut text = [0u8; 512];
-            // SAFETY: the buffer is as long as the size given, the format and the zone are C strings that outlive the
-            // call, and the locale is open. What is written is NUL-terminated and `written` bytes long.
-            let written = unsafe { strftime_l(text.as_mut_ptr().cast(), text.len(), fmt_ptr, &time, self.0) };
-            // Nothing written is a format that came to nothing, or to more than the buffer: the caller falls back.
-            (written > 0).then(|| String::from_utf8_lossy(&text[..written]).into_owned())
+            // SAFETY: the buffer is as long as the size given, the format and `time.zone` are C strings that outlive
+            // the call, and the locale is open. What is written is NUL-terminated and `written` bytes long.
+            let written = unsafe { strftime_l(text.as_mut_ptr().cast(), text.len(), fmt.as_ptr(), time, self.0) };
+            if written > 0 {
+                return Some(String::from_utf8_lossy(&text[..written]).into_owned());
+            }
+            // `strftime_l` returns 0 both when the format legitimately comes to nothing (such as `%p` in a 24-hour
+            // locale) and when the output does not fit in the buffer. Prepending a single ASCII sentinel byte ensures
+            // every valid result writes at least one byte, separating empty output (`written == 1`) from overflow
+            // (`written == 0`) as the buffer grows.
+            let mut sentinel = Vec::with_capacity(fmt_bytes.len() + 2);
+            sentinel.push(b'x');
+            sentinel.extend_from_slice(fmt_bytes);
+            sentinel.push(0);
+            let mut cap = text.len().max(fmt_bytes.len()).checked_mul(2)?;
+            loop {
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(cap).ok()?;
+                buf.resize(cap, 0);
+                // SAFETY: `buf` is `cap` bytes long, `sentinel` is NUL-terminated with no interior NUL (as `fmt` is a
+                // `CStr`), `time.zone` outlives the call, and the locale is open.
+                let written = unsafe {
+                    strftime_l(
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        sentinel.as_ptr().cast(),
+                        time,
+                        self.0,
+                    )
+                };
+                if written > 0 {
+                    return Some(String::from_utf8_lossy(&buf[1..written]).into_owned());
+                }
+                cap = cap.checked_mul(2)?;
+            }
         }
     }
 
@@ -1460,6 +1502,32 @@ mod libc_locale {
         fn drop(&mut self) {
             // SAFETY: opened by `newlocale`, and freed once.
             unsafe { freelocale(self.0) };
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn format_tm_distinguishes_genuinely_empty_output_from_overflow() {
+            let locale = Locale::open("C.UTF-8").expect("C.UTF-8 is always present on Linux");
+            // With `isdst < 0` and an empty zone, POSIX `strftime_l` produces an empty string for `%Z` and returns 0.
+            let time = Tm {
+                sec: 9,
+                min: 5,
+                hour: 14,
+                mday: 21,
+                mon: 10,
+                year: 126,
+                wday: 6,
+                yday: 324,
+                isdst: -1,
+                gmtoff: 0,
+                zone: c"".as_ptr(),
+            };
+            assert_eq!(locale.format_tm(&time, c"%Z"), Some(String::new()));
+            assert_eq!(locale.format_tm(&time, c""), Some(String::new()));
         }
     }
 }
@@ -1888,6 +1956,80 @@ mod tests {
         set_locale_registry(None);
         set_language("en");
         assert!(!format_day_month(&when).contains("2026"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn long_datetime_formats_stay_in_the_active_locale() {
+        let _language = lock_language();
+        let dir = testing::temp_dir("long-datetime");
+        let registry = dir.join("locales.json");
+        std::fs::write(
+            &registry,
+            r#"{"en": {"locale": "en_US.UTF-8"}, "da": {"locale": "C.UTF-8"}}"#,
+        )
+        .unwrap();
+        set_locale_registry(Some(registry));
+        let when = glib::DateTime::from_utc(2026, 11, 21, 14, 5, 9.0).unwrap();
+
+        set_language("da");
+        assert_eq!(format_datetime(&when, ""), "");
+        let c_locale = libc_locale::Locale::open("C.UTF-8").expect("C.UTF-8 is available on Linux");
+        assert_eq!(c_locale.format(&when, ""), Some(String::new()));
+
+        // 511 bytes fits in the 512-byte stack fast path (with NUL); 512 bytes spills to the heap and must still
+        // format in C.UTF-8 (`14:05:09`), not fall back to the process's startup locale (`02:05:09 PM`).
+        let fits_stack = format!("{}%X", "a".repeat(503));
+        assert_eq!(
+            format_datetime(&when, &fits_stack),
+            format!("{}14:05:09", "a".repeat(503))
+        );
+        let spills_heap = format!("{}%X", "a".repeat(504));
+        assert_eq!(
+            format_datetime(&when, &spills_heap),
+            format!("{}14:05:09", "a".repeat(504))
+        );
+        let prepared = libc_locale::PreparedFormat::new(spills_heap);
+        assert_eq!(
+            c_locale.format_prepared(&when, &prepared),
+            Some(format!("{}14:05:09", "a".repeat(504)))
+        );
+
+        // Multi-doubling growth and multibyte UTF-8 text past the stack buffer.
+        assert_eq!(format_datetime(&when, &"%X ".repeat(300)), "14:05:09 ".repeat(300));
+        assert_eq!(
+            format_datetime(&when, &"%c ".repeat(200)),
+            "Sat Nov 21 14:05:09 2026 ".repeat(200)
+        );
+        assert_eq!(
+            format_datetime(&when, &format!("{}%X", "é".repeat(300))),
+            format!("{}14:05:09", "é".repeat(300))
+        );
+
+        if libc_locale::Locale::open("en_US.UTF-8")
+            .and_then(|locale| locale.time_format())
+            .is_some()
+        {
+            set_language("en");
+            // 501 + 11 = 512 bytes overflows the stack buffer; 300 * 12 = 3600 bytes crosses two heap doublings.
+            assert_eq!(
+                format_datetime(&when, &format!("{}%X", "a".repeat(501))),
+                format!("{}02:05:09 PM", "a".repeat(501))
+            );
+            assert_eq!(format_datetime(&when, &"%X ".repeat(300)), "02:05:09 PM ".repeat(300));
+        }
+
+        // If a 24-hour locale with empty `%p` is installed, verify empty output stays empty rather than falling back.
+        for name in ["da_DK.UTF-8", "de_DE.UTF-8", "fr_FR.UTF-8"] {
+            if let Some(locale) = libc_locale::Locale::open(name) {
+                assert_eq!(locale.format(&when, "%p"), Some(String::new()), "{name}");
+                break;
+            }
+        }
+
+        set_locale_registry(None);
+        set_language("en");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
