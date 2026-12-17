@@ -18,21 +18,25 @@ jobs:
     name: Build and test
     runs-on: ubuntu-latest
     # The apps built on omui ship as Arch packages for Omarchy, against Arch's GTK, so it is tested there.
-    container: archlinux:latest
+    container:
+      image: archlinux:latest
+      options: --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g
     defaults:
       run:
         shell: bash
     env:
       # Nothing here reads debug information, and a seventh of the build was writing it.
       CARGO_PROFILE_DEV_DEBUG: 0
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
       - name: Install what omui builds and tests with
         # gcc and pkgconf suffice for building (instead of all of base-devel); glib2 has glib-compile-resources;
         # gtk4 has the broadway display the GTK tests run on; the font is the interface's own, and the container has
         # none at all until one is installed; gdb prints a crashed app's backtrace (OMUI_QA_BACKTRACE).
-        run: >
-          pacman -Syu --noconfirm --needed git gcc pkgconf rust gtk4 glib2 glib2-devel dbus
-          ttf-jetbrains-mono gdb
+        run: |
+          sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed git gcc pkgconf rust gtk4 glib2 glib2-devel dbus \
+            ttf-jetbrains-mono gdb
 
       - uses: actions/checkout@v7
 
@@ -66,9 +70,9 @@ jobs:
             !target/qa-*.png
             /home/tester/.cargo/registry/cache
             /home/tester/.cargo/registry/index
-          key: target-${{ steps.built-with.outputs.versions }}-${{ steps.built-with.outputs.deps }}
+          key: target-lld-${{ steps.built-with.outputs.versions }}-${{ steps.built-with.outputs.deps }}
           restore-keys: |
-            target-${{ steps.built-with.outputs.versions }}-
+            target-lld-${{ steps.built-with.outputs.versions }}-
 
       - name: Give tester ownership of checkout and restored cache
         run: |
