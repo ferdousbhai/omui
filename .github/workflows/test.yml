@@ -77,40 +77,27 @@ jobs:
 
       - name: Set up R2 sccache
         if: ${{ vars.R2_SCCACHE_BUCKET != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-        uses: lockyer-labs/setup-build-caching@3a847ce6490f96158e387405f5a0ef551369aadf # v0.1.1
+        uses: ferdousbhai/setup-r2-sccache@e7442ce6f2f14b490ed3c18bee72cfed05583e56 # v1.0.0
         with:
-          backend: s3
-          s3-bucket: ${{ vars.R2_SCCACHE_BUCKET }}
-          s3-endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
-          s3-key-prefix: v1/
-
-      - name: Start sccache server
-        if: ${{ vars.R2_SCCACHE_BUCKET != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_SCCACHE_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
-          SCCACHE_SKIP_CACHE_CHECK: "1"
-        run: su tester -c "\"$RUSTC_WRAPPER\" --start-server || true"
+          bucket: ${{ vars.R2_SCCACHE_BUCKET }}
+          endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_SCCACHE_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
+          run-as: tester
 
       - name: Format
         run: su tester -c 'cargo fmt --check'
 
       - name: Lint
-        env:
-          SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
         run: su tester -c 'cargo clippy --locked --all-targets --all-features -- -D warnings'
 
       - name: Test
         # Everything that needs no display: the theme and its palette, Hyprland's rounding against a hyprctl and an
         # event socket of the test's own, the language and the catalogs, the portal file picker against a portal of
         # the test's own.
-        env:
-          SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
         run: su tester -c 'LANG=en_US.UTF-8 cargo test --locked --all-features'
 
       - name: Test with GTK running and drive the gallery
         # GTK broadway tests and all five QA scripts (including critical failure and gdb backtrace checks) run in
         # parallel, each on its own private broadway display.
-        env:
-          SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
         run: su tester -c 'LANG=en_US.UTF-8 dev/check.sh --gtk-qa'
