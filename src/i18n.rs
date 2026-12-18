@@ -47,11 +47,15 @@ use std::{
     time::Duration,
 };
 
-use gtk::{gio, glib, prelude::*};
+use gtk::{glib, prelude::*};
 
 pub use check::CatalogCheck;
 
-use crate::json;
+use crate::{
+    json,
+    tasks::Debounce,
+    watch::{WatchSet, WatchSpec, deepest_existing_ancestor},
+};
 
 /// omui's own strings: the few its widgets say themselves.
 const OMUI_ENGLISH: &str = include_str!("i18n/en.json");
@@ -852,9 +856,8 @@ const DEBOUNCE: Duration = Duration::from_millis(100);
 /// writes it. It needs a main loop but no display.
 pub struct Translator {
     file: PathBuf,
-    monitor: RefCell<Option<gio::FileMonitor>>,
-    pending: RefCell<Option<glib::SourceId>>,
-    debounce: Duration,
+    watches: RefCell<WatchSet>,
+    pending: Debounce,
 }
 
 impl Translator {
@@ -897,9 +900,8 @@ impl Translator {
     fn follow_with_debounce(file: impl Into<PathBuf>, debounce: Duration) -> Rc<Translator> {
         let translator = Rc::new(Translator {
             file: file.into(),
-            monitor: RefCell::default(),
-            pending: RefCell::default(),
-            debounce,
+            watches: RefCell::default(),
+            pending: Debounce::new(debounce),
         });
         translator.reload();
         translator.watch();
@@ -921,48 +923,38 @@ impl Translator {
         set_language(&Self::read_language(&self.file));
     }
 
-    /// `omarchy language` replaces the file, and a first pick creates it and maybe its directory. So the directory
-    /// is watched, not the file, and with it the nearest directory above that exists, to see the directory arrive;
-    /// they are looked for again after every change.
+    /// `omarchy language` replaces the file, and a first pick creates it and maybe its directory. When the parent
+    /// directory exists, only it is watched, filtered to the language file's basename; otherwise only the deepest
+    /// existing ancestor is watched, filtered to the next missing path component. Monitors are recreated only when
+    /// the watched directory itself changes or is replaced.
     fn watch(self: &Rc<Self>) {
         let parent = self.file.parent().unwrap_or(Path::new("/"));
-        let monitor = parent.ancestors().find(|dir| dir.is_dir()).and_then(|dir| {
-            let file = gio::File::for_path(dir);
-            let monitor = file
-                .monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
-                .ok()?;
-            let weak = Rc::downgrade(self);
-            monitor.connect_changed(move |_, _, _, _| {
-                if let Some(translator) = weak.upgrade() {
-                    translator.schedule();
-                }
-            });
-            Some(monitor)
+        let specs = if parent.is_dir() {
+            self.file
+                .file_name()
+                .map(|name| vec![WatchSpec::new(parent.to_path_buf(), [name.to_os_string()])])
+                .unwrap_or_default()
+        } else if let Some((ancestor, missing)) = deepest_existing_ancestor(parent) {
+            vec![WatchSpec::new(ancestor, [missing])]
+        } else {
+            Vec::new()
+        };
+        let weak = Rc::downgrade(self);
+        self.watches.borrow_mut().sync(specs, move || {
+            if let Some(translator) = weak.upgrade() {
+                translator.schedule();
+            }
         });
-        self.monitor.replace(monitor);
     }
 
     fn schedule(self: &Rc<Self>) {
-        if let Some(id) = self.pending.take() {
-            id.remove();
-        }
         let weak = Rc::downgrade(self);
-        let id = glib::timeout_add_local_once(self.debounce, move || {
+        self.pending.schedule(move || {
             if let Some(translator) = weak.upgrade() {
-                translator.pending.take();
                 translator.reload();
                 translator.watch();
             }
         });
-        self.pending.replace(Some(id));
-    }
-}
-
-impl Drop for Translator {
-    fn drop(&mut self) {
-        if let Some(id) = self.pending.take() {
-            id.remove();
-        }
     }
 }
 
@@ -1810,6 +1802,53 @@ mod tests {
         std::fs::write(&file, "ar\n").unwrap();
         testing::spin_for(120);
         assert_eq!(language(), "da");
+        set_language("en");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn translator_watches_only_relevant_dir_ignores_noise_and_reuses_monitor() {
+        let _main = testing::main_loop();
+        let _language = lock_language();
+        let dir = testing::temp_dir("language-scoped");
+        set_locale_registry(None);
+        let file = dir.join("config/omarchy/language");
+        let translator = Translator::follow_with_debounce(&file, Duration::from_millis(40));
+
+        // While `config/omarchy` is absent, only the deepest existing ancestor (`dir`) is watched.
+        assert_eq!(translator.watches.borrow().paths(), vec![dir.clone()]);
+        let ancestor_ptrs = translator.watches.borrow().monitor_ptrs();
+        std::fs::write(dir.join("unrelated"), "noise").unwrap();
+        testing::spin_for(90);
+        assert!(!translator.pending.is_pending());
+        assert_eq!(translator.watches.borrow().monitor_ptrs(), ancestor_ptrs);
+
+        // Creating the parent directory and language file upgrades the watch to `config/omarchy`.
+        let parent = file.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::write(&file, "da\n").unwrap();
+        assert!(testing::spin_until(5000, || language() == "da"));
+        assert_eq!(translator.watches.borrow().paths(), vec![parent.clone()]);
+        let ptrs = translator.watches.borrow().monitor_ptrs();
+
+        // Unrelated files in `~/.config/omarchy` do not wake the debouncer or recreate the monitor.
+        std::fs::write(parent.join("other-setting"), "ignored").unwrap();
+        testing::spin_for(90);
+        assert!(!translator.pending.is_pending());
+        assert_eq!(translator.watches.borrow().monitor_ptrs(), ptrs);
+
+        // Same-directory atomic rename (`tmp -> language`) reloads without recreating the directory monitor.
+        let tmp = parent.join("language.tmp");
+        std::fs::write(&tmp, "ar\n").unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+        assert!(testing::spin_until(5000, || language() == "ar"));
+        assert_eq!(
+            translator.watches.borrow().monitor_ptrs(),
+            ptrs,
+            "parent dir monitor is reused across language file updates"
+        );
+
+        drop(translator);
         set_language("en");
         std::fs::remove_dir_all(&dir).unwrap();
     }

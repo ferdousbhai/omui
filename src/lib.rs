@@ -10,17 +10,20 @@ pub mod icons;
 mod json;
 mod keys;
 mod layout;
+mod list;
 pub mod picker;
 #[cfg(feature = "qa")]
 pub mod qa;
 mod rounding;
 mod rows;
 mod shell;
+mod tasks;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]
 mod tests;
 pub mod theme;
+mod watch;
 mod widgets;
 
 pub use gtk;
@@ -31,12 +34,14 @@ pub use i18n::{Translator, tr, trf, trn, trnf};
 pub use icons::{icon, icon_button, icon_menu_button};
 pub use keys::{Keys, ShortcutOverlay, ShortcutSection, on_key, quit_keys, text_has_focus};
 pub use layout::{Nav, Split, WeakNav, WeakSplit, clamp, on_narrow, page, tabs};
+pub use list::VirtualList;
 pub use picker::{
     FakeFilePicker, FileFilter, FilePicker, PickDetail, PickError, PickOptions, Picked, PortalFilePicker,
 };
 pub use rounding::Rounding;
 pub use rows::{ExpanderRow, Group, Row, combo_row, entry_row, password_row, switch_row};
 pub use shell::{Shell, Title, Toast, claim_titlebar, header, header_without_title};
+pub use tasks::{Debounce, Latest, LatestToken, Receiver, Sender, TryRecvError, channel};
 pub use theme::{APP_PRIORITY, Colors, Theme, Tokens, blend, omarchy_state_dir};
 pub use widgets::{Banner, EmptyState, avatar, badge, clear, label, set_class, sidebar_row, single_tab_stop, spinner};
 

@@ -37,6 +37,8 @@ fn with_gtk() {
     a_confirmation_with_a_name_follows_a_switch_of_language();
     every_window_is_named_by_the_apps_short_name();
     activated_rows_dispatch_and_follow_reparenting();
+    debounce_latest_and_channel_unbind_on_widget_destroy();
+    virtual_list_recycles_rows_updates_selects_and_tears_down();
     #[cfg(feature = "qa")]
     qa_selects_a_list_views_item_through_its_model();
     #[cfg(feature = "qa")]
@@ -93,6 +95,231 @@ fn activated_rows_dispatch_and_follow_reparenting() {
     assert_eq!(*fired.borrow(), ["a1", "a2"]);
     b.widget.emit_by_name::<()>("activate", &[]);
     assert_eq!(*fired.borrow(), ["a1", "a2", "b"]);
+    window.destroy();
+}
+
+fn debounce_latest_and_channel_unbind_on_widget_destroy() {
+    use std::{cell::Cell, time::Duration};
+
+    // Debounce::for_widget cancels its pending timer on destroy and ignores later schedules.
+    let window = gtk::Window::new();
+    let label = gtk::Label::new(Some("initial"));
+    window.set_child(Some(&label));
+    let fired = Rc::new(Cell::new(0usize));
+    let debounce = crate::Debounce::for_widget(Duration::from_millis(40), &label);
+    let dropped_early = crate::Debounce::for_widget(Duration::from_millis(40), &label);
+    drop(dropped_early);
+    debounce.schedule({
+        let fired = fired.clone();
+        move || fired.set(fired.get() + 1)
+    });
+    assert!(debounce.is_pending());
+
+    // Latest::for_widget invalidates outstanding tokens when its widget is destroyed.
+    let latest = crate::Latest::for_widget(&label);
+    let token = latest.next();
+    assert!(token.is_current());
+
+    // channel().attach_to delivers worker updates to the widget and closes on destroy.
+    let (tx, rx) = crate::channel::<String>();
+    rx.attach_to(&label, |label, text| label.set_label(&text));
+    let (tx_done, rx_done) = crate::channel::<u32>();
+    rx_done.attach_to(&label, |_, _| {});
+    drop(tx_done);
+
+    tx.send("from worker".to_owned()).unwrap();
+    wait_until("channel update reached label", || label.label() == "from worker");
+
+    let gone = label.downgrade();
+    window.destroy();
+    drop((window, label));
+    wait_until("label disposed with zero ref cycles", || gone.upgrade().is_none());
+    assert!(!debounce.is_pending(), "destroy cancelled pending debounce");
+    assert!(token.is_stale(), "destroy invalidated Latest token");
+    assert!(tx.is_closed(), "destroy closed attached channel");
+    assert!(tx.send("after destroy".to_owned()).is_err());
+
+    // Scheduling after destroy is a no-op; spin past the debounce delay to prove nothing fires.
+    debounce.schedule({
+        let fired = fired.clone();
+        move || fired.set(fired.get() + 1)
+    });
+    assert!(!debounce.is_pending());
+    let until = std::time::Instant::now() + Duration::from_millis(80);
+    let main = glib::MainContext::default();
+    while std::time::Instant::now() < until {
+        main.iteration(false);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(fired.get(), 0);
+}
+
+fn virtual_list_recycles_rows_updates_selects_and_tears_down() {
+    use std::cell::Cell;
+
+    struct RowHandle {
+        label: gtk::Label,
+        alive: Rc<Cell<usize>>,
+    }
+    impl Drop for RowHandle {
+        fn drop(&mut self) {
+            self.alive.set(self.alive.get() - 1);
+        }
+    }
+
+    let setups = Rc::new(Cell::new(0usize));
+    let unbinds = Rc::new(Cell::new(0usize));
+    let alive = Rc::new(Cell::new(0usize));
+
+    let list = crate::VirtualList::<String>::with_unbind(
+        {
+            let setups = setups.clone();
+            let alive = alive.clone();
+            move || {
+                setups.set(setups.get() + 1);
+                alive.set(alive.get() + 1);
+                let label = gtk::Label::builder().xalign(0.0).build();
+                (
+                    RowHandle {
+                        label: label.clone(),
+                        alive: alive.clone(),
+                    },
+                    label,
+                )
+            }
+        },
+        |row, item| row.label.set_label(item),
+        {
+            let unbinds = unbinds.clone();
+            move |row| {
+                unbinds.set(unbinds.get() + 1);
+                row.label.set_label("");
+            }
+        },
+    );
+
+    let scroller = gtk::ScrolledWindow::builder().child(&list.widget).vexpand(true).build();
+    let window = gtk::Window::builder()
+        .child(&scroller)
+        .default_width(320)
+        .default_height(240)
+        .build();
+    window.present();
+
+    // 2,000 items must instantiate only O(viewport) row widgets.
+    list.replace((0..2000).map(|i| format!("Item {i}")));
+    assert_eq!(list.len(), 2000);
+    assert!(!list.is_empty());
+    assert_eq!(list.get(0).as_deref(), Some("Item 0"));
+    assert_eq!(list.get(1999).as_deref(), Some("Item 1999"));
+    assert_eq!(list.with_item(42, String::len), Some("Item 42".len()));
+    assert_eq!(list.get(2000), None);
+
+    wait_until("virtual list realized visible rows", || {
+        let mut child = list.widget.first_child();
+        while let Some(widget) = child {
+            if let Some(label) = widget.first_child().and_downcast::<gtk::Label>()
+                && label.label() == "Item 0"
+                && label.is_mapped()
+            {
+                return true;
+            }
+            child = widget.next_sibling();
+        }
+        false
+    });
+    // GTK4's ListView caches ~200 recycled rows around the viewport regardless of total item count.
+    assert!(
+        setups.get() > 0 && setups.get() < 400,
+        "2000 items set up only {} recycled rows",
+        setups.get()
+    );
+
+    // Selection, in-place update, and activation callbacks.
+    let selected_events = Rc::new(RefCell::new(Vec::<Option<(u32, String)>>::new()));
+    list.connect_selected({
+        let selected_events = selected_events.clone();
+        move |sel| selected_events.borrow_mut().push(sel.map(|(i, s)| (i, s.clone())))
+    });
+    let activated_events = Rc::new(RefCell::new(Vec::<(u32, String)>::new()));
+    list.connect_activated({
+        let activated_events = activated_events.clone();
+        move |i, s| activated_events.borrow_mut().push((i, s.clone()))
+    });
+
+    assert_eq!(list.selected_index(), None);
+    list.select(Some(2));
+    assert_eq!(list.selected_index(), Some(2));
+    assert_eq!(list.selected().as_deref(), Some("Item 2"));
+    assert!(list.set(2, "Item 2 edited".to_owned()));
+    assert!(!list.set(9999, "nope".to_owned()));
+    assert_eq!(list.selected().as_deref(), Some("Item 2 edited"));
+    list.select(None);
+    assert_eq!(list.selected_index(), None);
+    assert_eq!(
+        *selected_events.borrow(),
+        [
+            Some((2, "Item 2".to_owned())),
+            Some((2, "Item 2 edited".to_owned())),
+            None,
+        ]
+    );
+
+    list.widget.emit_by_name::<()>("activate", &[&1u32]);
+    assert_eq!(*activated_events.borrow(), [(1, "Item 1".to_owned())]);
+
+    // QA selection helper works seamlessly against VirtualList.
+    #[cfg(feature = "qa")]
+    {
+        let mut target = None;
+        let mut child = list.widget.first_child();
+        while let Some(widget) = child {
+            if let Some(label) = widget.first_child().and_downcast::<gtk::Label>()
+                && label.label() == "Item 1"
+                && label.is_mapped()
+            {
+                target = Some(label);
+                break;
+            }
+            child = widget.next_sibling();
+        }
+        crate::qa::select(target.expect("Item 1 visible").upcast_ref()).unwrap();
+        assert_eq!(list.selected_index(), Some(1));
+    }
+
+    // Incremental mutations: push, extend, splice, remove, clear.
+    list.clear();
+    assert!(list.is_empty());
+    assert!(unbinds.get() > 0, "clearing unbound previously bound rows");
+    list.push("alpha".to_owned());
+    list.extend(["beta".to_owned(), "gamma".to_owned()]);
+    list.splice(1, 1, ["BETA".to_owned(), "beta2".to_owned()]);
+    assert_eq!(list.len(), 4);
+    assert!(list.remove(2));
+    assert!(!list.remove(99));
+    assert_eq!(
+        (0..list.len()).filter_map(|i| list.get(i)).collect::<Vec<_>>(),
+        ["alpha", "BETA", "gamma"]
+    );
+
+    // Unselectable list exposes no SingleSelection and ignores select().
+    let feed = crate::VirtualList::<&'static str>::unselectable(
+        || {
+            let label = gtk::Label::new(None);
+            (label.clone(), label)
+        },
+        |label, text| label.set_label(text),
+    );
+    assert!(feed.selection().is_none());
+    feed.replace(["one", "two"]);
+    feed.select(Some(0));
+    assert_eq!(feed.selected_index(), None);
+    assert_eq!(feed.len(), 2);
+
+    // Destroying the window tears down every recycled row handle with zero leaks.
+    window.destroy();
+    drop((window, scroller, list, feed));
+    wait_until("all VirtualList row handles torn down", || alive.get() == 0);
 }
 
 fn a_split_needs_as_little_height_at_any_width() {

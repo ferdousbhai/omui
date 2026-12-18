@@ -13,13 +13,19 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
+    ffi::OsString,
     fmt::Write as _,
     path::PathBuf,
     rc::Rc,
     time::Duration,
 };
 
-use gtk::{gdk, gio, glib, prelude::*};
+use gtk::{gdk, glib, prelude::*};
+
+use crate::{
+    tasks::Debounce,
+    watch::{WatchSet, WatchSpec, deepest_existing_ancestor},
+};
 
 /// The colours every stylesheet rule is written against, each `#rrggbb`. In CSS they are `@om_bg`, `@om_surface`,
 /// `@om_text`, `@om_accent`, `@om_danger`, `@om_success`, `@om_warning`, `@om_muted`, `@om_highlight`, `@om_border` and
@@ -412,18 +418,9 @@ const DEBOUNCE: Duration = Duration::from_millis(150);
 struct Palette {
     tokens: RefCell<Tokens>,
     colors: RefCell<Colors>,
-    monitors: RefCell<Vec<gio::FileMonitor>>,
-    pending: RefCell<Option<glib::SourceId>>,
-    debounce: Duration,
+    watches: RefCell<WatchSet>,
+    pending: Debounce,
     changed: Box<dyn Fn(&Tokens)>,
-}
-
-impl Drop for Palette {
-    fn drop(&mut self) {
-        if let Some(id) = self.pending.take() {
-            id.remove();
-        }
-    }
 }
 
 impl Palette {
@@ -437,9 +434,8 @@ impl Palette {
         let palette = Rc::new(Self {
             tokens: RefCell::new(tokens),
             colors: RefCell::new(colors),
-            monitors: RefCell::new(Vec::new()),
-            pending: RefCell::new(None),
-            debounce,
+            watches: RefCell::default(),
+            pending: Debounce::new(debounce),
             changed: Box::new(changed),
         });
         palette.watch();
@@ -459,52 +455,53 @@ impl Palette {
         }
     }
 
-    /// Omarchy replaces the theme directory by `mv` and rewrites theme.name on a switch. Watched: the directory the
-    /// theme path resolves to (its identity, not the stable spelling), the state directory, and its parents below the
-    /// home directory (or the home directory itself when none of them exist yet), so a state directory that appears
-    /// later is seen too.
+    /// Omarchy replaces the theme directory by `mv` or symlink swap and rewrites `theme.name` on a switch.
+    ///
+    /// When the state directory exists, only it (filtered to `theme`/`theme.name`) and the resolved theme directory
+    /// (filtered to `colors.toml`/`light.mode`) are watched; when the state directory is absent, only its deepest
+    /// existing ancestor is watched, filtered to the next missing path component. Monitors are recreated only when a
+    /// watched directory or symlink target actually changes.
     fn watch(self: &Rc<Self>) {
         let state = omarchy_state_dir();
-        let home = home();
-        let mut dirs: Vec<PathBuf> = std::fs::canonicalize(state.join("theme")).ok().into_iter().collect();
-        for dir in state.ancestors().take_while(|p| *p != home) {
-            if dir.is_dir() && !dirs.iter().any(|seen| seen == dir) {
-                dirs.push(dir.to_path_buf());
-            }
-        }
-        if dirs.is_empty() && home.is_dir() {
-            dirs.push(home);
-        }
-        let mut monitors = Vec::new();
-        for dir in dirs.into_iter().filter(|d| d.is_dir()) {
-            let file = gio::File::for_path(&dir);
-            let Ok(monitor) = file.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) else {
-                continue;
-            };
-            let weak = Rc::downgrade(self);
-            monitor.connect_changed(move |_, _, _, _| {
-                if let Some(palette) = weak.upgrade() {
-                    palette.schedule();
+        let specs = if state.is_dir() {
+            let mut specs = vec![WatchSpec::new(
+                state.clone(),
+                [OsString::from("theme"), OsString::from("theme.name")],
+            )];
+            if let Ok(resolved) = std::fs::canonicalize(state.join("theme"))
+                && resolved.is_dir()
+            {
+                let theme_names = [OsString::from("colors.toml"), OsString::from("light.mode")];
+                if let Some(existing) = specs.iter_mut().find(|spec| spec.dir == resolved) {
+                    existing.names.extend(theme_names);
+                    existing.names.sort();
+                    existing.names.dedup();
+                } else {
+                    specs.push(WatchSpec::new(resolved, theme_names));
                 }
-            });
-            monitors.push(monitor);
-        }
-        self.monitors.replace(monitors);
+            }
+            specs
+        } else if let Some((ancestor, missing)) = deepest_existing_ancestor(&state) {
+            vec![WatchSpec::new(ancestor, [missing])]
+        } else {
+            Vec::new()
+        };
+        let weak = Rc::downgrade(self);
+        self.watches.borrow_mut().sync(specs, move || {
+            if let Some(palette) = weak.upgrade() {
+                palette.schedule();
+            }
+        });
     }
 
     fn schedule(self: &Rc<Self>) {
-        if let Some(id) = self.pending.take() {
-            id.remove();
-        }
         let weak = Rc::downgrade(self);
-        let id = glib::timeout_add_local_once(self.debounce, move || {
+        self.pending.schedule(move || {
             if let Some(palette) = weak.upgrade() {
-                palette.pending.take();
                 palette.reload();
-                palette.watch(); // the theme directory a switch replaced is a new directory
+                palette.watch();
             }
         });
-        self.pending.replace(Some(id));
     }
 }
 
@@ -835,6 +832,8 @@ fn set_enum(object: &impl IsA<glib::Object>, property: &str, nick: &str) {
 
 #[cfg(test)]
 mod tests {
+    use gtk::gio;
+
     use super::*;
 
     #[test]
@@ -1184,6 +1183,87 @@ mod tests {
         std::fs::write(state.join("theme/light.mode"), "").unwrap();
         settle(5, Duration::ZERO);
         assert!(palette.tokens.borrow().light, "a dark grey that the theme calls light");
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[test]
+    fn palette_watches_only_relevant_dirs_ignores_noise_and_reuses_monitors() {
+        let _main = crate::testing::main_loop();
+        let scratch = crate::testing::temp_dir("theme-scoped");
+        // SAFETY: guarded by `main_loop()`, matching `a_theme_swapped_by_mv_is_followed`.
+        unsafe { std::env::set_var("HOME", &scratch) };
+        let state = omarchy_state_dir();
+        let debounce = Duration::from_millis(40);
+        let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+        let palette = Palette::follow_with_debounce(debounce, {
+            let seen = seen.clone();
+            move |tokens| seen.borrow_mut().push(tokens.background.clone())
+        });
+
+        // When Omarchy state is absent, only the deepest existing ancestor ($HOME) is watched.
+        assert_eq!(palette.watches.borrow().paths(), vec![scratch.clone()]);
+        let initial_ptrs = palette.watches.borrow().monitor_ptrs();
+        std::fs::write(scratch.join("unrelated.txt"), "noise").unwrap();
+        crate::testing::spin_for(90);
+        assert!(!palette.pending.is_pending(), "unrelated file in $HOME is ignored");
+        assert_eq!(palette.watches.borrow().monitor_ptrs(), initial_ptrs);
+
+        // Once Omarchy state exists (via symlinked theme), only `current` and the resolved theme dir are watched.
+        let themes = scratch.join("themes");
+        let theme_a = themes.join("a");
+        let theme_b = themes.join("b");
+        write_theme(&theme_a, "#111111");
+        write_theme(&theme_b, "#222222");
+        std::fs::create_dir_all(&state).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&theme_a, state.join("theme")).unwrap();
+        std::fs::write(state.join("theme.name"), "a\n").unwrap();
+        assert!(crate::testing::spin_until(5000, || {
+            palette.tokens.borrow().background == "#111111"
+        }));
+        let canon_a = std::fs::canonicalize(&theme_a).unwrap();
+        assert_eq!(
+            palette.watches.borrow().paths(),
+            vec![state.clone(), canon_a],
+            "hot ancestors (.local, .local/state, omarchy) are not watched"
+        );
+        let ptrs = palette.watches.borrow().monitor_ptrs();
+
+        // Unrelated writes in `.local/state`, `current`, and `theme` do not wake the debouncer or recreate monitors.
+        std::fs::write(scratch.join(".local/state/noise"), "x").unwrap();
+        std::fs::write(state.join("wallpaper.png"), "x").unwrap();
+        std::fs::write(theme_a.join("hyprland.conf"), "x").unwrap();
+        crate::testing::spin_for(90);
+        assert!(!palette.pending.is_pending());
+        assert_eq!(palette.watches.borrow().monitor_ptrs(), ptrs);
+
+        // In-place edit of colors.toml reloads without tearing down or recreating either monitor.
+        write_theme(&theme_a, "#123456");
+        assert!(crate::testing::spin_until(5000, || {
+            palette.tokens.borrow().background == "#123456"
+        }));
+        assert_eq!(
+            palette.watches.borrow().monitor_ptrs(),
+            ptrs,
+            "monitors stay alive when directories were not replaced"
+        );
+
+        // Replacing the `theme` symlink keeps the `current` monitor and swaps only the theme dir monitor.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&theme_b, state.join("theme.next")).unwrap();
+            std::fs::rename(state.join("theme.next"), state.join("theme")).unwrap();
+            assert!(crate::testing::spin_until(5000, || {
+                palette.tokens.borrow().background == "#222222"
+            }));
+            let canon_b = std::fs::canonicalize(&theme_b).unwrap();
+            assert_eq!(palette.watches.borrow().paths(), vec![state.clone(), canon_b]);
+            let after_swap = palette.watches.borrow().monitor_ptrs();
+            assert_eq!(after_swap[0], ptrs[0], "state dir monitor was reused");
+            assert_ne!(after_swap[1], ptrs[1], "retargeted theme dir got a fresh monitor");
+        }
+
+        drop(palette);
         std::fs::remove_dir_all(&scratch).unwrap();
     }
 }

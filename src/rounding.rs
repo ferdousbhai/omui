@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MIT
 //! Hyprland's window rounding (`decoration:rounding`), followed live, so an app's corners match its window's.
 //!
-//! Themes and a user's own config can both set it, so the value in effect is asked of `hyprctl` rather than read from
-//! a file: once at the start, and again each time Hyprland's event socket announces `configreloaded`, which it sends
-//! once the new values are in effect. Nothing polls. A socket that cannot be reached, or that drops, is tried again,
-//! less often each time, and the value is asked for anew on every connection, since a reload may have come between.
-//! Away from Hyprland nothing is asked and the corners stay square, as Omarchy's own are by default.
+//! Themes and a user's own config can both set it, so the value in effect is queried directly over Hyprland's
+//! `.socket.sock` IPC (falling back to `hyprctl` when no command socket sits beside the event socket, such as in
+//! tests) rather than read from a file: once when the event socket connects, and again each time it announces
+//! `configreloaded`, which Hyprland sends once the new values are in effect. Nothing polls. A socket that cannot be
+//! reached, or that drops, is tried again, less often each time, and the value is asked for anew on every connection,
+//! since a reload may have come between. Away from Hyprland nothing is asked and the corners stay square, as Omarchy's
+//! own are by default.
 
 use std::{
     cell::{Cell, RefCell},
+    ffi::OsStr,
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -26,6 +29,7 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 pub struct Rounding {
     hyprctl: Option<PathBuf>,
     events: Option<PathBuf>,
+    command_socket: Option<PathBuf>,
     radius: Cell<i32>,
     /// A query is running, and whether an event came while it was: it may have read the value from before.
     asking: Cell<bool>,
@@ -54,7 +58,13 @@ impl Rounding {
                 .join(signature)
                 .join(".socket2.sock")
         });
-        (glib::find_program_in_path("hyprctl"), events)
+        let hyprctl = glib::find_program_in_path("hyprctl").or_else(|| {
+            events
+                .as_ref()
+                .map(|path| path.with_file_name(".socket.sock"))
+                .filter(|path| is_socket(path))
+        });
+        (hyprctl, events)
     }
 
     /// Follows the rounding `hyprctl` reports, asking again when the socket at `events` says the config was
@@ -71,9 +81,15 @@ impl Rounding {
         first_retry: Duration,
         changed: impl Fn(i32) + 'static,
     ) -> Rc<Self> {
+        // Without a hyprctl to ask there is nothing an event could lead to.
+        let events = events.filter(|_| hyprctl.is_some());
+        let command_socket = events
+            .as_ref()
+            .filter(|path| path.file_name() == Some(OsStr::new(".socket2.sock")))
+            .map(|path| path.with_file_name(".socket.sock"));
         let rounding = Rc::new(Self {
-            // Without a hyprctl to ask there is nothing an event could lead to.
-            events: events.filter(|_| hyprctl.is_some()),
+            events,
+            command_socket,
             hyprctl,
             radius: Cell::new(0),
             asking: Cell::new(false),
@@ -85,8 +101,11 @@ impl Rounding {
             listener: RefCell::new(None),
             changed: Box::new(changed),
         });
-        rounding.ask();
-        rounding.listen();
+        if rounding.events.is_some() {
+            rounding.listen();
+        } else {
+            rounding.ask();
+        }
         rounding
     }
 
@@ -103,10 +122,11 @@ impl Rounding {
             self.again.set(true);
             return;
         }
+        let command_socket = self.command_socket.clone();
         let weak = Rc::downgrade(self);
         let timeout = self.query_timeout;
         let task = glib::spawn_future_local(async move {
-            let answer = query(&hyprctl, timeout).await;
+            let answer = query(&hyprctl, command_socket.as_deref(), timeout).await;
             let Some(this) = weak.upgrade() else { return };
             this.asking.set(false);
             // No answer leaves the rounding as it was: a compositor mid-reload is not a reason to square the corners.
@@ -128,12 +148,14 @@ impl Rounding {
         };
         let weak = Rc::downgrade(self);
         let task = glib::spawn_future_local(async move {
+            let mut asked_initial = false;
             loop {
                 let address = gio::UnixSocketAddress::new(&path);
                 if let Ok(connection) = gio::SocketClient::new().connect_future(&address).await {
                     match weak.upgrade() {
                         Some(this) => {
                             this.retry.set(this.first_retry);
+                            asked_initial = true;
                             this.ask();
                         }
                         None => return,
@@ -148,6 +170,13 @@ impl Rounding {
                                 None => return,
                             }
                         }
+                    }
+                } else if !asked_initial {
+                    // The event socket is not listening yet; still ask once now rather than waiting for it.
+                    asked_initial = true;
+                    match weak.upgrade() {
+                        Some(this) => this.ask(),
+                        None => return,
                     }
                 }
                 // Not there yet, or gone: Hyprland restarting, or a session that is ending.
@@ -170,9 +199,64 @@ impl Drop for Rounding {
     }
 }
 
+/// Queries Hyprland directly over `.socket.sock` when available, avoiding subprocess spawns; falls back to running
+/// `hyprctl -j getoption decoration:rounding` otherwise (e.g., when a test supplies a fake `hyprctl` script).
+async fn query(hyprctl: &Path, command_socket: Option<&Path>, timeout: Duration) -> Option<i32> {
+    if is_socket(hyprctl) {
+        return query_socket(hyprctl, timeout).await;
+    }
+    if let Some(socket) = command_socket
+        && is_socket(socket)
+    {
+        return query_socket(socket, timeout).await;
+    }
+    query_hyprctl(hyprctl, timeout).await
+}
+
+fn is_socket(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Direct Hyprland IPC (`j/getoption decoration:rounding` over `.socket.sock`), with a bounded reply size and timeout.
+async fn query_socket(socket: &Path, timeout: Duration) -> Option<i32> {
+    glib::future_with_timeout(timeout, async {
+        let address = gio::UnixSocketAddress::new(socket);
+        let connection = gio::SocketClient::new().connect_future(&address).await.ok()?;
+        let output = connection.output_stream();
+        output
+            .write_all_future(&b"j/getoption decoration:rounding"[..], glib::Priority::DEFAULT)
+            .await
+            .ok()?;
+        let _ = connection.socket().shutdown(false, true);
+        let input = connection.input_stream();
+        let mut reply = Vec::new();
+        while reply.len() < 64 * 1024 {
+            let chunk = input.read_bytes_future(4096, glib::Priority::DEFAULT).await.ok()?;
+            if chunk.is_empty() {
+                break;
+            }
+            reply.extend_from_slice(&chunk);
+        }
+        let text = std::str::from_utf8(&reply).ok()?;
+        parse_rounding(text)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// `hyprctl -j getoption decoration:rounding`, whose answer is `{"option": …, "int": 4, "set": true}`. None when it
 /// cannot be run, fails, does not answer in time, or says something else.
-async fn query(hyprctl: &Path, timeout: Duration) -> Option<i32> {
+async fn query_hyprctl(hyprctl: &Path, timeout: Duration) -> Option<i32> {
     struct KillOnDrop(Option<gio::Subprocess>);
     impl Drop for KillOnDrop {
         fn drop(&mut self) {
@@ -198,7 +282,11 @@ async fn query(hyprctl: &Path, timeout: Duration) -> Option<i32> {
     if !process.is_successful() {
         return None;
     }
-    let radius = crate::json::parse(&output?).ok()?.get("int")?.as_f64()?;
+    parse_rounding(&output?)
+}
+
+fn parse_rounding(output: &str) -> Option<i32> {
+    let radius = crate::json::parse(output).ok()?.get("int")?.as_f64()?;
     (0.0..=1000.0).contains(&radius).then_some(radius as i32)
 }
 
@@ -254,27 +342,26 @@ mod tests {
             },
         );
         assert_eq!(rounding.radius(), 0, "square until hyprctl has answered");
-        // Once at the start, and once more when the event socket connects.
+        // Asked once as soon as the event socket connects (no duplicate startup query).
         let mut hyprland = None;
         assert!(testing::spin_until(5000, || {
             hyprland = hyprland
                 .take()
                 .or_else(|| listener.accept().ok().map(|(stream, _)| stream));
-            // Both answered: a query still running would read the next answer written below.
-            hyprland.is_some() && calls(&dir) == 2 && rounding.radius() == 4 && !rounding.asking.get()
+            hyprland.is_some() && calls(&dir) == 1 && rounding.radius() == 4 && !rounding.asking.get()
         }));
         let mut hyprland = hyprland.unwrap();
 
         answer(&dir, 10);
         testing::spin_for(80);
-        assert_eq!(calls(&dir), 2, "nothing asks while nothing is announced");
+        assert_eq!(calls(&dir), 1, "nothing asks while nothing is announced");
         // Events arrive in pieces; only a whole configreloaded line counts.
         hyprland.write_all(b"activewindow>>kitty,\xff~\nconfigrel").unwrap();
         testing::spin_for(60);
-        assert_eq!(calls(&dir), 2);
+        assert_eq!(calls(&dir), 1);
         hyprland.write_all(b"oaded>>\n").unwrap();
         assert!(testing::spin_until(5000, || rounding.radius() == 10 && !rounding.asking.get()));
-        assert_eq!(calls(&dir), 3);
+        assert_eq!(calls(&dir), 2);
         assert_eq!(*seen.borrow(), [4, 10], "told once for each new value");
 
         // The socket drops (Hyprland restarted): it is reached again, and asked again.
@@ -372,6 +459,132 @@ mod tests {
             }),
             "dropping Rounding kills its running hyprctl subprocess"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn direct_socket_ipc_queries_without_spawning_hyprctl() {
+        use std::{
+            io::Read,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
+            },
+        };
+
+        let _main = testing::main_loop();
+        let dir = testing::temp_dir("rounding-ipc");
+        // Trap `hyprctl`: if anything spawns it instead of using `.socket.sock`, `spawned` is created.
+        let spawned = dir.join("spawned");
+        let trap_hyprctl = dir.join("hyprctl");
+        std::fs::write(
+            &trap_hyprctl,
+            format!("#!/bin/sh\ntouch '{}'\necho '{{\"int\":99}}'\n", spawned.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&trap_hyprctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cmd_path = dir.join(".socket.sock");
+        let evt_path = dir.join(".socket2.sock");
+        let cmd_listener = UnixListener::bind(&cmd_path).unwrap();
+        cmd_listener.set_nonblocking(true).unwrap();
+        let evt_listener = UnixListener::bind(&evt_path).unwrap();
+        evt_listener.set_nonblocking(true).unwrap();
+
+        let current_radius = Arc::new(AtomicI32::new(8));
+        let ipc_calls = Arc::new(AtomicUsize::new(0));
+        let hang = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = std::thread::spawn({
+            let current_radius = current_radius.clone();
+            let ipc_calls = ipc_calls.clone();
+            let hang = hang.clone();
+            let stop = stop.clone();
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match cmd_listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut req = [0u8; 64];
+                            let n = stream.read(&mut req).unwrap_or(0);
+                            assert_eq!(&req[..n], b"j/getoption decoration:rounding");
+                            ipc_calls.fetch_add(1, Ordering::Relaxed);
+                            if hang.load(Ordering::Relaxed) {
+                                // Hold connection open past timeout, until test stops.
+                                while !stop.load(Ordering::Relaxed) {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                                break;
+                            }
+                            let r = current_radius.load(Ordering::Relaxed);
+                            let _ = write!(
+                                stream,
+                                "{{\"option\":\"decoration:rounding\",\"int\":{r},\"set\":true}}"
+                            );
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let rounding = Rounding::follow_with(
+            Some(trap_hyprctl),
+            Some(evt_path),
+            Duration::from_millis(120),
+            Duration::from_millis(40),
+            {
+                let seen = seen.clone();
+                move |radius| seen.borrow_mut().push(radius)
+            },
+        );
+        let mut events = None;
+        assert!(testing::spin_until(5000, || {
+            events = events.take().or_else(|| evt_listener.accept().ok().map(|(s, _)| s));
+            events.is_some()
+                && ipc_calls.load(Ordering::Relaxed) == 1
+                && rounding.radius() == 8
+                && !rounding.asking.get()
+        }));
+        assert!(!spawned.exists(), "direct .socket.sock IPC must never spawn hyprctl");
+
+        // `configreloaded>>` triggers a single direct IPC query.
+        current_radius.store(12, Ordering::Relaxed);
+        events.as_mut().unwrap().write_all(b"configreloaded>>\n").unwrap();
+        assert!(testing::spin_until(5000, || {
+            rounding.radius() == 12 && !rounding.asking.get()
+        }));
+        assert_eq!(ipc_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(*seen.borrow(), [8, 12]);
+        assert!(!spawned.exists());
+
+        // Dropping event stream triggers reconnect and re-query via direct IPC.
+        current_radius.store(6, Ordering::Relaxed);
+        drop(events);
+        let mut events2 = None;
+        assert!(testing::spin_until(5000, || {
+            events2 = events2.take().or_else(|| evt_listener.accept().ok().map(|(s, _)| s));
+            events2.is_some() && rounding.radius() == 6 && !rounding.asking.get()
+        }));
+        assert_eq!(ipc_calls.load(Ordering::Relaxed), 3);
+        assert!(!spawned.exists());
+
+        // A hanging command socket times out cleanly and leaves the previous rounding intact.
+        hang.store(true, Ordering::Relaxed);
+        events2.as_mut().unwrap().write_all(b"configreloaded>>\n").unwrap();
+        assert!(testing::spin_until(5000, || {
+            ipc_calls.load(Ordering::Relaxed) == 4 && !rounding.asking.get()
+        }));
+        assert_eq!(rounding.radius(), 6);
+        assert!(!spawned.exists());
+
+        drop(rounding);
+        drop(events2);
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
