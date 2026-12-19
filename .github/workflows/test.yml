@@ -89,6 +89,9 @@ jobs:
           secret-access-key: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
           run-as: tester
 
+      - name: Dependency budget
+        run: su tester -c 'bash -n dev/check-deps.sh && dev/check-deps.sh'
+
       - name: Format
         run: su tester -c 'cargo fmt --check'
 

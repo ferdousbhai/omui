@@ -19,6 +19,8 @@ fi
 export LANG=${LANG:-en_US.UTF-8}
 
 if (( ! gtk_qa_only )); then
+  bash -n dev/check-deps.sh
+  dev/check-deps.sh
   cargo fmt --check
   cargo clippy --locked --all-targets --all-features -- -D warnings
   cargo test --locked --all-features

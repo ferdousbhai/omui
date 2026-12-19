@@ -27,7 +27,7 @@ Every window live-follows Omarchy's theme (`colors.toml`), Hyprland `decoration:
 | `src/dev.rs` | `dev::shot` PNG capture (`feature = "dev"`) |
 | `src/tests.rs`, `src/testing.rs` | Unit + Broadway GTK tests |
 | `examples/gallery.rs` | Interactive widget showcase and QA target |
-| `dev/` | `check.sh`, `gtk-tests.sh`, `qa.sh`, `preview.sh`, `keys.sh`, `outline/` |
+| `dev/` | `check.sh`, `check-deps.sh`, `gtk-tests.sh`, `qa.sh`, `preview.sh`, `keys.sh`, `outline/` |
 
 ## Setup and boot rules
 
