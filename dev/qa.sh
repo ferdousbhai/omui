@@ -32,13 +32,29 @@ else
 fi
 broadway_pid=""
 app_pid=""
+# shellcheck disable=SC2329 # invoked by EXIT trap
 cleanup() {
   local status=$?
+  trap - EXIT INT TERM
   # Only the app and the display this script started.
-  [[ -z $app_pid ]] || kill -TERM "$app_pid" 2>/dev/null || true
-  [[ -z $app_pid ]] || wait "$app_pid" 2>/dev/null || true
-  [[ -z $broadway_pid ]] || kill -TERM "$broadway_pid" 2>/dev/null || true
-  [[ -z $broadway_pid ]] || wait "$broadway_pid" 2>/dev/null || true
+  local pid
+  for pid in "$app_pid" "$broadway_pid"; do
+    [[ -z $pid ]] || kill -TERM "$pid" 2>/dev/null || true
+  done
+  for _ in {1..30}; do
+    local alive=0
+    for pid in "$app_pid" "$broadway_pid"; do
+      [[ -z $pid ]] || ! kill -0 "$pid" 2>/dev/null || alive=1
+    done
+    (( alive == 0 )) && break
+    sleep 0.1
+  done
+  for pid in "$app_pid" "$broadway_pid"; do
+    [[ -z $pid ]] || kill -KILL "$pid" 2>/dev/null || true
+  done
+  for pid in "$app_pid" "$broadway_pid"; do
+    [[ -z $pid ]] || wait "$pid" 2>/dev/null || true
+  done
   [[ -z $ours ]] || rm -rf -- "$ours"
   exit "$status"
 }
@@ -125,7 +141,7 @@ env -u WAYLAND_DISPLAY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u GTK_THEME -u HY
   XDG_CACHE_HOME="$root/cache" XDG_RUNTIME_DIR="$root/runtime" \
   GDK_BACKEND=broadway BROADWAY_DISPLAY=":$display" OMUI_QA=1 OMUI_QA_INPUT="127.0.0.1:$port" OMUI_QA_FD=3 \
   OMUI_QA_SCRIPT="$script" \
-  timeout "${OMUI_QA_TIMEOUT:-120}" "${under[@]}" "$app" "$@" <"$script" 3>"$root/answers" &
+  timeout --kill-after=2 "${OMUI_QA_TIMEOUT:-120}" "${under[@]}" "$app" "$@" <"$script" 3>"$root/answers" &
 app_pid=$!
 wait "$app_pid" || status=$?
 app_pid=""
@@ -133,7 +149,7 @@ app_pid=""
 kill -0 "$broadway_pid" 2>/dev/null || { echo "qa: the broadway display ended:" >&2; cat "$root/broadwayd.log" >&2; }
 
 # Each command beside its answer; `quit`'s answer, or the failure that ended the run, comes last.
-grep -Ev '^[[:space:]]*(#|$)' "$script" | awk -v answers="$root/answers" '
+{ grep -Ev '^[[:space:]]*(#|$)' "$script" || true; } | awk -v answers="$root/answers" '
   { if ((getline answer < answers) > 0) { print "> " $0; print "< " answer } else { print "> " $0 " (not run)" } }
   END { while ((getline answer < answers) > 0) print "< " answer }'
 (( status == 0 )) && echo "qa: passed" || echo "qa: failed with status $status"

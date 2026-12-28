@@ -33,10 +33,24 @@ gallery="${CARGO_TARGET_DIR:-target}/debug/examples/gallery"
 
 logs=$(mktemp -d /tmp/omui-check.XXXXXX)
 pids=()
+# shellcheck disable=SC2329 # invoked by EXIT trap
 cleanup() {
   local status=$?
+  trap - EXIT INT TERM
+  local pid
   for pid in "${pids[@]}"; do
     kill -TERM "$pid" 2>/dev/null || true
+  done
+  for _ in {1..50}; do
+    local alive=0
+    for pid in "${pids[@]}"; do
+      ! kill -0 "$pid" 2>/dev/null || alive=1
+    done
+    (( alive == 0 )) && break
+    sleep 0.1
+  done
+  for pid in "${pids[@]}"; do
+    kill -KILL "$pid" 2>/dev/null || true
   done
   for pid in "${pids[@]}"; do
     wait "$pid" 2>/dev/null || true

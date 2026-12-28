@@ -1466,8 +1466,9 @@ mod libc_locale {
             sentinel.push(b'x');
             sentinel.extend_from_slice(fmt_bytes);
             sentinel.push(0);
+            const MAX_FORMAT_BUF: usize = 1024 * 1024;
             let mut cap = text.len().max(fmt_bytes.len()).checked_mul(2)?;
-            loop {
+            while cap <= MAX_FORMAT_BUF {
                 let mut buf = Vec::new();
                 buf.try_reserve_exact(cap).ok()?;
                 buf.resize(cap, 0);
@@ -1487,6 +1488,7 @@ mod libc_locale {
                 }
                 cap = cap.checked_mul(2)?;
             }
+            None
         }
     }
 

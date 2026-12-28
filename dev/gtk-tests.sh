@@ -10,11 +10,20 @@ command -v gtk4-broadwayd >/dev/null || { echo "gtk-tests: gtk4-broadwayd is req
 
 root=$(mktemp -d /tmp/omui-gtk-tests.XXXXXX)
 broadway_pid=""
+# shellcheck disable=SC2329 # invoked by EXIT trap
 cleanup() {
   local status=$?
+  trap - EXIT INT TERM
   # Only the display this script started.
-  [[ -z $broadway_pid ]] || kill -TERM "$broadway_pid" 2>/dev/null || true
-  [[ -z $broadway_pid ]] || wait "$broadway_pid" 2>/dev/null || true
+  if [[ -n $broadway_pid ]]; then
+    kill -TERM "$broadway_pid" 2>/dev/null || true
+    for _ in {1..30}; do
+      kill -0 "$broadway_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL "$broadway_pid" 2>/dev/null || true
+    wait "$broadway_pid" 2>/dev/null || true
+  fi
   rm -rf -- "$root"
   exit "$status"
 }

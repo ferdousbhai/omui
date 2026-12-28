@@ -1532,9 +1532,19 @@ type Input = Arc<Mutex<TcpStream>>;
 static INPUT: OnceLock<Result<Input, String>> = OnceLock::new();
 
 /// Connects to the input of the broadway display the app is on, as its web page does: a WebSocket at `address`
-/// (`OMUI_QA_INPUT`, which dev/qa.sh sets).
+/// (`OMUI_QA_INPUT`, which dev/qa.sh sets). Retries briefly on `ConnectionRefused` in case `gtk4-broadwayd` created
+/// its Unix socket before binding its TCP port.
 fn connect(address: &str) -> Result<Input, String> {
-    let mut socket = TcpStream::connect(address).map_err(|e| format!("broadway input at {address}: {e}"))?;
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut socket = loop {
+        match TcpStream::connect(address) {
+            Ok(socket) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("broadway input at {address}: {e}")),
+        }
+    };
     // Each key event and frame roundtrip is a tiny 26-byte WebSocket frame: without TCP_NODELAY, Nagle's algorithm
     // plus Linux's 40 ms delayed ACK stalls every key press and every painted frame.
     let _ = socket.set_nodelay(true);
@@ -1629,13 +1639,16 @@ fn roundtrips(message: &[u8]) -> Vec<(u32, u16, u32)> {
                 .map(|flags| 3 + if flags & 1 != 0 { 4 } else { 0 } + if flags & 2 != 0 { 4 } else { 0 }),
             OP_SET_TRANSIENT_FOR | OP_RELEASE_TEXTURE => Some(4),
             // The texture's ID and length, then its bytes.
-            OP_UPLOAD_TEXTURE => u32_at(body + 4).map(|len| 8 + len as usize),
+            OP_UPLOAD_TEXTURE => u32_at(body + 4).and_then(|len| 8usize.checked_add(len as usize)),
             // The surface, then a count of four-byte words of node operations.
-            OP_SET_NODES => u32_at(body + 2).map(|words| 6 + 4 * words as usize),
+            OP_SET_NODES => u32_at(body + 2).and_then(|words| (words as usize).checked_mul(4)?.checked_add(6)),
             OP_ROUNDTRIP => Some(6),
             _ => None,
         };
-        let Some(end) = size.map(|size| body + size).filter(|end| *end <= message.len()) else {
+        let Some(end) = size
+            .and_then(|size| body.checked_add(size))
+            .filter(|end| *end <= message.len())
+        else {
             break;
         };
         if message[at] == OP_ROUNDTRIP

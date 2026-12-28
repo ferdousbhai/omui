@@ -106,12 +106,16 @@ fn give_focus(page: &gtk::Widget, returns_to: &glib::WeakRef<gtk::Widget>) {
     }
 }
 
-/// Escape, or Alt and the left arrow: the keys that go back a page.
-fn is_back(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
+/// Escape, or Alt and the back arrow (Left in LTR, Right in RTL): the keys that go back a page.
+fn is_back(key: gdk::Key, modifiers: gdk::ModifierType, rtl: bool) -> bool {
     let held =
         modifiers & (gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SHIFT_MASK);
-    (key == gdk::Key::Escape && held.is_empty())
-        || (matches!(key, gdk::Key::Left | gdk::Key::KP_Left) && held == gdk::ModifierType::ALT_MASK)
+    let back_arrow = if rtl {
+        matches!(key, gdk::Key::Right | gdk::Key::KP_Right)
+    } else {
+        matches!(key, gdk::Key::Left | gdk::Key::KP_Left)
+    };
+    (key == gdk::Key::Escape && held.is_empty()) || (back_arrow && held == gdk::ModifierType::ALT_MASK)
 }
 
 mod imp {
@@ -650,7 +654,7 @@ impl Split {
             let state = state.clone();
             move |_, key, _, modifiers| match Split::of(&state) {
                 Some(split)
-                    if is_back(key, modifiers)
+                    if is_back(key, modifiers, split.widget.direction() == gtk::TextDirection::Rtl)
                         && split.is_collapsed()
                         && split.shows_sidebar()
                         && split.shows_content() =>
@@ -944,8 +948,11 @@ impl Nav {
         widget.add_child(&state.root);
         let back = {
             let state = state.clone();
-            move || match Nav::of(&state) {
-                Some(nav) if nav.visible_tag().is_some() => {
+            move |rtl_filter: Option<bool>| match Nav::of(&state) {
+                Some(nav)
+                    if nav.visible_tag().is_some()
+                        && rtl_filter.is_none_or(|rtl| (nav.widget.direction() == gtk::TextDirection::Rtl) == rtl) =>
+                {
                     nav.pop();
                     glib::Propagation::Stop
                 }
@@ -956,10 +963,15 @@ impl Nav {
         // are at their root.
         let keys = gtk::EventControllerKey::new();
         keys.connect_key_pressed({
+            let state = state.clone();
             let back = back.clone();
             move |_, key, _, modifiers| {
-                if is_back(key, modifiers) {
-                    back()
+                let rtl = state
+                    .widget
+                    .upgrade()
+                    .is_some_and(|widget| widget.direction() == gtk::TextDirection::Rtl);
+                if is_back(key, modifiers, rtl) {
+                    back(None)
                 } else {
                     glib::Propagation::Proceed
                 }
@@ -970,10 +982,17 @@ impl Nav {
         // is on screen, and a dialog over the window holds it back.
         let anywhere = gtk::ShortcutController::new();
         anywhere.set_scope(gtk::ShortcutScope::Managed);
-        anywhere.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("Escape|<Alt>Left|<Alt>KP_Left"),
-            Some(gtk::CallbackAction::new(move |_, _| back())),
-        ));
+        for (trigger, rtl_filter) in [
+            ("Escape", None),
+            ("<Alt>Left|<Alt>KP_Left", Some(false)),
+            ("<Alt>Right|<Alt>KP_Right", Some(true)),
+        ] {
+            let back = back.clone();
+            anywhere.add_shortcut(gtk::Shortcut::new(
+                gtk::ShortcutTrigger::parse_string(trigger),
+                Some(gtk::CallbackAction::new(move |_, _| back(rtl_filter))),
+            ));
+        }
         widget.add_controller(anywhere);
         Self { widget, state }
     }
@@ -1163,12 +1182,17 @@ mod tests {
     fn back_is_escape_or_alt_left_and_nothing_else() {
         let none = gdk::ModifierType::empty();
         let alt = gdk::ModifierType::ALT_MASK;
-        assert!(is_back(gdk::Key::Escape, none));
-        assert!(is_back(gdk::Key::Left, alt));
-        assert!(!is_back(gdk::Key::Left, none));
-        assert!(!is_back(gdk::Key::Escape, alt));
-        assert!(!is_back(gdk::Key::Left, alt | gdk::ModifierType::SHIFT_MASK));
+        assert!(is_back(gdk::Key::Escape, none, false));
+        assert!(is_back(gdk::Key::Left, alt, false));
+        assert!(!is_back(gdk::Key::Right, alt, false));
+        assert!(!is_back(gdk::Key::Left, none, false));
+        assert!(!is_back(gdk::Key::Escape, alt, false));
+        assert!(!is_back(gdk::Key::Left, alt | gdk::ModifierType::SHIFT_MASK, false));
+        // RTL mirrors Alt+Left to Alt+Right while keeping Escape.
+        assert!(is_back(gdk::Key::Escape, none, true));
+        assert!(is_back(gdk::Key::Right, alt, true));
+        assert!(!is_back(gdk::Key::Left, alt, true));
         // Caps Lock and Num Lock are held on many keyboards.
-        assert!(is_back(gdk::Key::Escape, gdk::ModifierType::LOCK_MASK));
+        assert!(is_back(gdk::Key::Escape, gdk::ModifierType::LOCK_MASK, false));
     }
 }

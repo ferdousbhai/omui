@@ -7,6 +7,10 @@ cd -- "$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 lockfile="${1:-Cargo.lock}"
 max_ext=67
 banned=(
+  libadwaita
+  libadwaita-sys
+  serde_json
+  notify
   tokio
   reqwest
   ureq

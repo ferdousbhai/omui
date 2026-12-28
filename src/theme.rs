@@ -78,24 +78,26 @@ impl Tokens {
     /// Strata's `tokens_from_quattro` in its default "darker" form: the keys of an Omarchy `colors.toml` to semantic
     /// colours. None when background, foreground or accent is missing or not a hex colour.
     ///
-    /// Unlike Strata's, the colours that are drawn as text are kept readable on the background: several light themes
-    /// have a soft foreground and pastel status colours, and their darker background takes the rest.
+    /// Unlike Strata's, the colours that are drawn as text are kept readable across every tonal surface (`bg`,
+    /// `panel`, `canvas`, `raised`, `elevated`): both light themes with pastel status colours and dark themes with
+    /// lifted dialog/card surfaces keep WCAG AA contrast.
     pub fn from_colors(name: &str, colors_toml: &str) -> Option<Tokens> {
-        Self::from_values(name, &parse_lines(colors_toml))
+        Self::from_values(name, &parse_lines(colors_toml), false)
     }
 
-    fn from_values(name: &str, values: &HashMap<&str, &str>) -> Option<Tokens> {
+    fn from_values(name: &str, values: &HashMap<&str, &str>, light_file: bool) -> Option<Tokens> {
         let get = |key: &str| values.get(key).copied().and_then(channels);
         let source_bg = get("background")?;
         let text = get("foreground")?;
         let accent = get("accent")?;
         let bg = get("dark_background").unwrap_or(source_bg);
         let bg_lum = luminance_rgb(bg);
-        let light = mode(values).unwrap_or_else(|| luminance_rgb(source_bg) > 0.45);
+        let light = mode(values).unwrap_or_else(|| light_file || luminance_rgb(source_bg) > 0.45);
+        let plane_lums = tonal_planes(bg, text, light).map(luminance_rgb);
         // A theme without its own green or yellow gets a fixed hue pulled a quarter of the way to its text colour, so
         // the two sit in the palette instead of on top of it.
         let toned = |hue: [u8; 3]| blend_rgb(hue, text, 0.25);
-        let status = |color: [u8; 3]| format_hex(readable_rgb(color, bg_lum, text, STATUS_CONTRAST));
+        let status = |color: [u8; 3]| format_hex(readable_rgb(color, bg_lum, &plane_lums, text, STATUS_CONTRAST));
         let background = format_hex(bg);
         Some(Tokens {
             name: name.to_owned(),
@@ -121,6 +123,7 @@ impl Tokens {
             dim_text: format_hex(readable_rgb(
                 blend_rgb(source_bg, text, 0.62),
                 bg_lum,
+                &plane_lums,
                 text,
                 TEXT_CONTRAST,
             )),
@@ -130,6 +133,26 @@ impl Tokens {
             accent: format_hex(accent),
             light,
         })
+    }
+}
+
+/// The four polarity-aware tonal surfaces (`panel`, `canvas`, `raised`, `elevated`) derived from `bg` and `text`.
+/// Shared between [`Tokens::from_values`] (WCAG contrast checks) and [`Theme::apply`] (CSS emission).
+fn tonal_planes(bg: [u8; 3], text: [u8; 3], light: bool) -> [[u8; 3]; 4] {
+    if light {
+        [
+            blend_rgb(bg, text, 0.035),
+            blend_rgb(bg, [0xff, 0xff, 0xff], 0.52),
+            blend_rgb(bg, [0xff, 0xff, 0xff], 0.85),
+            blend_rgb(bg, [0xff, 0xff, 0xff], 0.94),
+        ]
+    } else {
+        [
+            bg,
+            blend_rgb(bg, text, 0.025),
+            blend_rgb(bg, text, 0.055),
+            blend_rgb(bg, text, 0.09),
+        ]
     }
 }
 
@@ -144,9 +167,14 @@ fn mode(values: &HashMap<&str, &str>) -> Option<bool> {
         })
 }
 
-/// Black or white, whichever has the more contrast with `color` (the crossover of the WCAG contrast ratio).
+/// Black or white, whichever has the higher WCAG contrast ratio with `color` (always at least 4.58:1).
 fn on_color(color: &str) -> &'static str {
-    if luminance(color) > 0.179 { "#000000" } else { "#ffffff" }
+    let lum = luminance(color);
+    if contrast_lum(lum, 0.0) > contrast_lum(lum, 1.0) {
+        "#000000"
+    } else {
+        "#ffffff"
+    }
 }
 
 /// The names every theme answers to in [`Colors`], with the fallback palette's colour for each: Omarchy's own keys.
@@ -351,28 +379,36 @@ fn contrast(a: &str, b: &str) -> f64 {
     contrast_lum(luminance(a), luminance(b))
 }
 
-fn readable_rgb(color: [u8; 3], bg_lum: f64, text: [u8; 3], ratio: f64) -> [u8; 3] {
-    for step in 0..=10 {
+fn readable_rgb(color: [u8; 3], bg_lum: f64, plane_lums: &[f64], text: [u8; 3], ratio: f64) -> [u8; 3] {
+    const STEPS: u16 = 50;
+    let text_lum = luminance_rgb(text);
+    for step in 0..=STEPS {
         let candidate = if step == 0 {
             color
         } else {
-            blend_rgb(color, text, f64::from(step) / 10.0)
+            blend_rgb(color, text, f64::from(step) / f64::from(STEPS))
         };
-        if contrast_lum(luminance_rgb(candidate), bg_lum) >= ratio {
+        let lum = luminance_rgb(candidate);
+        let ok_bg = contrast_lum(lum, bg_lum) >= ratio;
+        let ok_planes = plane_lums
+            .iter()
+            .filter(|&&plane_lum| contrast_lum(text_lum, plane_lum) >= ratio)
+            .all(|&plane_lum| contrast_lum(lum, plane_lum) >= ratio);
+        if ok_bg && ok_planes {
             return candidate;
         }
     }
     text
 }
 
-/// `color`, moved toward `text` a tenth at a time until it reads at `ratio` on `background`. A colour that already
-/// does is returned as it is, and none ends up past `text`.
+/// `color`, moved toward `text` in 2% steps until it reads at `ratio` on `background`. A colour that already does is
+/// returned as it is, and none ends up past `text`.
 #[cfg(test)]
 fn readable(color: &str, background: &str, text: &str, ratio: f64) -> String {
     let (Some(c), Some(bg), Some(t)) = (channels(color), channels(background), channels(text)) else {
         return text.to_owned();
     };
-    format_hex(readable_rgb(c, luminance_rgb(bg), t, ratio))
+    format_hex(readable_rgb(c, luminance_rgb(bg), &[], t, ratio))
 }
 
 /// `$HOME`, read from the environment each time: glib caches its own answer.
@@ -394,11 +430,9 @@ fn read_omarchy() -> Option<(Tokens, Colors)> {
     let name = std::fs::read_to_string(state.join("theme.name")).unwrap_or_else(|_| "omarchy".into());
     let colors = std::fs::read_to_string(state.join("theme/colors.toml")).ok()?;
     let values = parse_lines(&colors);
-    let mut tokens = Tokens::from_values(name.trim(), &values)?;
     // A theme that does not say which it is in its colours says it with a file beside them, as Omarchy reads it.
-    if mode(&values).is_none() && state.join("theme/light.mode").exists() {
-        tokens.light = true;
-    }
+    let light_file = state.join("theme/light.mode").exists();
+    let tokens = Tokens::from_values(name.trim(), &values, light_file)?;
     Some((tokens, Colors::from_values(&values)))
 }
 
@@ -406,7 +440,7 @@ fn read_omarchy() -> Option<(Tokens, Colors)> {
 fn fallback() -> (Tokens, Colors) {
     let values = parse_lines(FALLBACK);
     (
-        Tokens::from_values("fallback", &values).expect("the bundled palette parses"),
+        Tokens::from_values("fallback", &values, false).expect("the bundled palette parses"),
         Colors::from_values(&values),
     )
 }
@@ -758,22 +792,13 @@ impl Theme {
         let _ = writeln!(css, "@define-color om_accent_fg {};", on_color(&t.accent));
         // Polarity-aware tonal planes: quiet chrome rail, airy content canvas, tactile raised cards, floating dialogs,
         // and an adaptive shadow colour, all derived from the theme's own ground and ink.
-        let (panel, canvas, raised, elevated, shadow) = if t.light {
-            (
-                blend(&t.background, &t.text, 0.035),
-                blend(&t.background, "#ffffff", 0.52),
-                blend(&t.background, "#ffffff", 0.85),
-                blend(&t.background, "#ffffff", 0.94),
-                "rgba(0, 0, 0, 0.14)",
-            )
+        let bg_rgb = channels(&t.background).unwrap_or([0x0e, 0x0e, 0x10]);
+        let text_rgb = channels(&t.text).unwrap_or([0xe6, 0xe6, 0xe9]);
+        let [panel, canvas, raised, elevated] = tonal_planes(bg_rgb, text_rgb, t.light).map(format_hex);
+        let shadow = if t.light {
+            "rgba(0, 0, 0, 0.14)"
         } else {
-            (
-                t.background.clone(),
-                blend(&t.background, &t.text, 0.025),
-                blend(&t.background, &t.text, 0.055),
-                blend(&t.background, &t.text, 0.09),
-                "rgba(0, 0, 0, 0.50)",
-            )
+            "rgba(0, 0, 0, 0.50)"
         };
         for (name, value) in [
             ("panel", panel.as_str()),
@@ -891,24 +916,92 @@ mod tests {
         assert_eq!(t.danger, "#e5484d");
         assert_eq!(
             (t.success.as_str(), t.warning.as_str()),
-            (blend("#46a758", "#000000", 0.25).as_str(), "#bf861b")
+            (blend("#46a758", "#000000", 0.25).as_str(), "#bb831a")
         );
     }
 
     #[test]
     fn ansi_colours_stand_in_and_mode_outranks_luminance() {
         let source = "mode = \"dark\"\nbackground = \"#fff\"\nforeground = \"#000\"\naccent = \"#00f\"\n\
-                      color1 = \"#aa0000\"\ncolor2 = \"#00aa00\"\ncolor3 = \"#777700\"\nlighter_background = \"#ffffff\"";
+                      color1 = \"#aa0000\"\ncolor2 = \"#008800\"\ncolor3 = \"#777700\"\nlighter_background = \"#ffffff\"";
         let t = Tokens::from_colors("x", source).unwrap();
         assert!(!t.light);
         assert_eq!(
             (t.danger.as_str(), t.success.as_str(), t.warning.as_str()),
-            ("#aa0000", "#00aa00", "#777700")
+            ("#aa0000", "#008800", "#777700")
         );
         assert_eq!(
             t.muted, "#e6e6e6",
             "a lighter_background equal to the background is ignored"
         );
+    }
+
+    #[test]
+    fn contrast_holds_across_all_tonal_surfaces_in_dark_and_light_palettes() {
+        let palettes = [
+            ("fallback", FALLBACK),
+            (
+                "tokyo-night",
+                "mode = \"dark\"\nbackground = \"#1a1b26\"\nforeground = \"#a9b1d6\"\naccent = \"#7aa2f7\"\n\
+                 red = \"#f7768e\"\ngreen = \"#9ece6a\"\nyellow = \"#e0af68\"",
+            ),
+            (
+                "everforest",
+                "mode = \"dark\"\nbackground = \"#2d353b\"\nforeground = \"#d3c6aa\"\naccent = \"#a7c080\"\n\
+                 red = \"#e67e80\"\ngreen = \"#a7c080\"\nyellow = \"#dbbc7f\"",
+            ),
+            (
+                "matte-black",
+                "mode = \"dark\"\nbackground = \"#121212\"\nforeground = \"#bebebe\"\naccent = \"#e68e0d\"\n\
+                 red = \"#d35f5f\"\ngreen = \"#ffc107\"\nyellow = \"#b91c1c\"",
+            ),
+            (
+                "catppuccin-latte",
+                "mode = \"light\"\nbackground = \"#eff1f5\"\ndark_background = \"#e3e4e8\"\n\
+                 foreground = \"#4c4f69\"\naccent = \"#1e66f5\"\nred = \"#d20f39\"\ngreen = \"#40a02b\"\n\
+                 yellow = \"#df8e1d\"",
+            ),
+            (
+                "flexoki-light",
+                "mode = \"light\"\nbackground = \"#fffcf0\"\ndark_background = \"#f2f0e5\"\n\
+                 foreground = \"#100f0f\"\naccent = \"#205ea6\"\nred = \"#af3029\"\ngreen = \"#66800b\"\n\
+                 yellow = \"#ad8301\"",
+            ),
+        ];
+        for (name, source) in palettes {
+            let t = Tokens::from_colors(name, source).unwrap();
+            let bg = channels(&t.background).unwrap();
+            let fg = channels(&t.text).unwrap();
+            let planes = tonal_planes(bg, fg, t.light);
+            for (surface_name, surface_rgb) in [
+                ("bg", bg),
+                ("panel", planes[0]),
+                ("canvas", planes[1]),
+                ("raised", planes[2]),
+                ("elevated", planes[3]),
+            ] {
+                let surface = format_hex(surface_rgb);
+                assert!(
+                    contrast(&t.dim_text, &surface) >= TEXT_CONTRAST,
+                    "{name}: dim_text {} on {surface_name} {surface} = {:.2}",
+                    t.dim_text,
+                    contrast(&t.dim_text, &surface)
+                );
+                for (label, status) in [("danger", &t.danger), ("success", &t.success), ("warning", &t.warning)] {
+                    assert!(
+                        contrast(status, &surface) >= STATUS_CONTRAST,
+                        "{name}: {label} {status} on {surface_name} {surface} = {:.2}",
+                        contrast(status, &surface)
+                    );
+                }
+            }
+            assert!(
+                contrast(&t.accent_foreground(), &t.accent) >= TEXT_CONTRAST,
+                "{name}: accent_foreground {} on accent {}",
+                t.accent_foreground(),
+                t.accent
+            );
+        }
     }
 
     #[test]
@@ -1108,15 +1201,43 @@ mod tests {
         std::fs::write(dir.join("colors.toml"), colors).unwrap();
     }
 
+    /// Restores `$HOME` and removes the scratch directory when dropped, even if a test panics.
+    struct TempHome {
+        previous: Option<OsString>,
+        dir: PathBuf,
+    }
+
+    impl TempHome {
+        fn new(name: &str) -> Self {
+            let dir = crate::testing::temp_dir(name);
+            let previous = std::env::var_os("HOME");
+            // SAFETY: callers hold `crate::testing::main_loop()`, which serializes all tests that touch `HOME`.
+            unsafe { std::env::set_var("HOME", &dir) };
+            Self { previous, dir }
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            // SAFETY: guarded by `crate::testing::main_loop()`.
+            unsafe {
+                match &self.previous {
+                    Some(home) => std::env::set_var("HOME", home),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     /// The one test that touches the environment and the file system: Omarchy's switch, replayed in a scratch home.
     /// No display is involved.
     #[test]
     fn a_theme_swapped_by_mv_is_followed() {
         // Taken first: the tests that hold it are the ones that read the environment or start glib's threads.
         let _main = crate::testing::main_loop();
-        let scratch = crate::testing::temp_dir("theme");
-        // SAFETY: the tests that read the environment hold the main loop, as this one does.
-        unsafe { std::env::set_var("HOME", &scratch) };
+        let home = TempHome::new("theme");
+        let scratch = &home.dir;
         let state = omarchy_state_dir();
         assert_eq!(state, scratch.join(".local/state/omarchy/current"));
 
@@ -1183,15 +1304,14 @@ mod tests {
         std::fs::write(state.join("theme/light.mode"), "").unwrap();
         settle(5, Duration::ZERO);
         assert!(palette.tokens.borrow().light, "a dark grey that the theme calls light");
-        std::fs::remove_dir_all(&scratch).unwrap();
+        drop(palette);
     }
 
     #[test]
     fn palette_watches_only_relevant_dirs_ignores_noise_and_reuses_monitors() {
         let _main = crate::testing::main_loop();
-        let scratch = crate::testing::temp_dir("theme-scoped");
-        // SAFETY: guarded by `main_loop()`, matching `a_theme_swapped_by_mv_is_followed`.
-        unsafe { std::env::set_var("HOME", &scratch) };
+        let home = TempHome::new("theme-scoped");
+        let scratch = &home.dir;
         let state = omarchy_state_dir();
         let debounce = Duration::from_millis(40);
         let seen = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -1264,6 +1384,5 @@ mod tests {
         }
 
         drop(palette);
-        std::fs::remove_dir_all(&scratch).unwrap();
     }
 }

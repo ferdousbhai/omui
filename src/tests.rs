@@ -1212,6 +1212,23 @@ fn a_switch_of_language_reaches_bound_text_and_turns_the_windows() {
     let (sidebar, content) = (gtk::Label::new(Some("list")), gtk::Label::new(Some("content")));
     let split = Split::new(&sidebar, &content, (240, 360), Some(600));
     split.set_resizable(true);
+    let expander = crate::ExpanderRow::new("Details", "");
+    let expander_arrow = {
+        fn find_image(widget: &gtk::Widget) -> Option<gtk::Image> {
+            if let Some(image) = widget.downcast_ref::<gtk::Image>() {
+                return Some(image.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(next) = child {
+                if let Some(image) = find_image(&next) {
+                    return Some(image);
+                }
+                child = next.next_sibling();
+            }
+            None
+        }
+        find_image(expander.widget.upcast_ref()).expect("expander row has an arrow icon")
+    };
     let button = gtk::Button::new();
     i18n::bind_label(&button, "omui-gtk Save");
     let undo = crate::icon_button(crate::icons::name::CLOSE, "");
@@ -1227,6 +1244,7 @@ fn a_switch_of_language_reaches_bound_text_and_turns_the_windows() {
     });
     let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
     page.append(&split.widget);
+    page.append(&expander.widget);
     page.append(&button);
     page.append(&undo);
     page.append(&status);
@@ -1247,6 +1265,7 @@ fn a_switch_of_language_reaches_bound_text_and_turns_the_windows() {
         (Some("omui-gtk Save"), "en 1,234.5")
     );
     assert_eq!((left_of(&sidebar), window.direction()), (0, gtk::TextDirection::Ltr));
+    assert_eq!(expander_arrow.icon_name().as_deref(), Some(crate::icons::name::FORWARD));
 
     i18n::set_language("da");
     assert_eq!(button.label().as_deref(), Some("Gem"));
@@ -1264,6 +1283,11 @@ fn a_switch_of_language_reaches_bound_text_and_turns_the_windows() {
     );
     assert_eq!(gtk::Widget::default_direction(), gtk::TextDirection::Rtl);
     assert_eq!(window.direction(), gtk::TextDirection::Rtl);
+    assert_eq!(
+        expander_arrow.icon_name().as_deref(),
+        Some(crate::icons::name::BACK),
+        "collapsed expander chevron mirrors in RTL"
+    );
     wait_until("the split is laid out anew", || left_of(&sidebar) > 0);
     assert_eq!(
         left_of(&sidebar) + sidebar.width(),
@@ -1284,6 +1308,7 @@ fn a_switch_of_language_reaches_bound_text_and_turns_the_windows() {
 
     i18n::set_language("en");
     assert_eq!(gtk::Widget::default_direction(), gtk::TextDirection::Ltr);
+    assert_eq!(expander_arrow.icon_name().as_deref(), Some(crate::icons::name::FORWARD));
     assert_eq!(button.label().as_deref(), Some("omui-gtk Save"));
     // A widget that has gone is no longer told. The test's own references go with the window: GTK keeps what had
     // the keyboard in a window for as long as the window itself is held.

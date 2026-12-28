@@ -11,7 +11,7 @@ Every window live-follows Omarchy's theme (`colors.toml`), Hyprland `decoration:
 | `src/lib.rs` | `application`, `application_opening`, `name_window`, `background`, `hold`, re-exports (`omui::gtk`) |
 | `src/theme.rs` | `Theme`, `Tokens`, `Colors`, `blend`, `APP_PRIORITY`, `colors.toml` watching, contrast adjustment |
 | `src/rounding.rs` | `Rounding`, Hyprland `decoration:rounding` via `.socket.sock` IPC (with `hyprctl` fallback) + `configreloaded` socket |
-| `src/i18n.rs`, `src/i18n/en.json` | `Translator`, `tr`/`trf`/`trn`/`trnf`, widget bindings, CLDR plurals, locale number/date formatting, `CatalogCheck` |
+| `src/i18n.rs`, `src/i18n/check.rs`, `src/i18n/en.json` | `Translator`, `tr`/`trf`/`trn`/`trnf`, widget bindings, CLDR plurals, locale number/date formatting, `CatalogCheck` |
 | `src/keys.rs` | `Keys`, `on_key`, `quit_keys`, `text_has_focus`, `ShortcutOverlay`, `ShortcutSection` |
 | `src/picker.rs` | `FilePicker`, `PortalFilePicker` (D-Bus), `FakeFilePicker`, `PickOptions`, `PickError` |
 | `src/shell.rs` | `Shell` (overlay + toast queue), `Toast`, `header`, `header_without_title`, `Title`, `claim_titlebar` |
@@ -20,13 +20,14 @@ Every window live-follows Omarchy's theme (`colors.toml`), Hyprland `decoration:
 | `src/list.rs` | `VirtualList` (zero-dep recycled-row `GtkListView` + `gio::ListStore`) |
 | `src/rows.rs` | `Group`, `Row`, `ExpanderRow`, `entry_row`, `password_row`, `switch_row`, `combo_row` |
 | `src/tasks.rs` | `Debounce`, `Latest`, `LatestToken`, `channel` (`Sender`, `Receiver`, `TryRecvError`) |
-| `src/widgets.rs` | `Banner`, `EmptyState`, `label`, `badge`, `avatar`, `spinner`, `sidebar_row`, `icon_menu_button`, `single_tab_stop`, `clear`, `set_class` |
-| `src/icons.rs`, `data/icons/` | 85 bundled Lucide symbolic icons (`icons::name::*`, `icon`, `icon_button`), built by `dev/outline` |
+| `src/watch.rs` | Scoped `gio::FileMonitor` directory watches shared by `theme` and `i18n` |
+| `src/widgets.rs` | `Banner`, `EmptyState`, `label`, `badge`, `avatar`, `spinner`, `sidebar_row`, `single_tab_stop`, `clear`, `set_class` |
+| `src/icons.rs`, `data/icons/` | 85 bundled Lucide symbolic icons (`icons::name::*`, `icon`, `icon_button`, `icon_menu_button`), built by `dev/outline` |
 | `src/omui.css` | Display-wide GTK reset + themed widget rules + `:dir(rtl)` mirroring |
 | `src/qa.rs`, `src/json.rs` | Headless Broadway JSON-line QA driver (`feature = "qa"`) |
 | `src/dev.rs` | `dev::shot` PNG capture (`feature = "dev"`) |
 | `src/tests.rs`, `src/testing.rs` | Unit + Broadway GTK tests |
-| `examples/gallery.rs` | Interactive widget showcase and QA target |
+| `examples/gallery.rs` | Interactive widget gallery and QA target |
 | `dev/` | `check.sh`, `check-deps.sh`, `gtk-tests.sh`, `qa.sh`, `preview.sh`, `keys.sh`, `outline/` |
 
 ## Setup and boot rules
@@ -65,8 +66,8 @@ fn main() -> gtk::glib::ExitCode {
 ## Theme and CSS
 
 - **Source**: Watches `~/.local/state/omarchy/current/theme/colors.toml`. Fallback without Omarchy: `#0e0e10` surface, `#FFD60A` accent, JetBrains Mono at 13 px times desktop text scale.
-- **Contrast adjustment**: Dim text (4.5:1) and status colors (3:1) shift toward text color on light themes where raw palette colors fail contrast.
-- **Named tokens**: `@om_bg`, `@om_surface`, `@om_text`, `@om_dim_text`, `@om_accent`, `@om_accent_fg` (auto black/white on accent), `@om_danger`, `@om_success`, `@om_warning`, `@om_muted`, `@om_highlight`, `@om_border`. Every `colors.toml` key is also exposed as `@om_color_<key>` and `Theme::get().unwrap().color("blue")`; the 12 core names (`accent`, `background`, `foreground`, `selection`, `muted`, `red`, `green`, `yellow`, `orange`, `blue`, `magenta`, `cyan`) always resolve (via ANSI aliases like `color1` or fallback).
+- **Contrast adjustment**: Dim text (4.5:1) and status colors (3:1) shift toward text color across dark and light palettes wherever raw palette colors fail WCAG AA contrast on any tonal surface (`@om_bg`, `@om_panel`, `@om_canvas`, `@om_raised`, `@om_elevated`).
+- **Named tokens**: `@om_bg`, `@om_surface`, `@om_panel`, `@om_canvas`, `@om_raised`, `@om_elevated`, `@om_shadow`, `@om_text`, `@om_dim_text`, `@om_accent`, `@om_accent_fg` (auto black/white on accent), `@om_danger`, `@om_success`, `@om_warning`, `@om_muted`, `@om_highlight`, `@om_border`. Every `colors.toml` key is also exposed as `@om_color_<key>` and `Theme::get().unwrap().color("blue")`; the 12 core names (`accent`, `background`, `foreground`, `selection`, `muted`, `red`, `green`, `yellow`, `orange`, `blue`, `magenta`, `cyan`) always resolve (via ANSI aliases like `color1` or fallback).
 - **Corners**: Read once via Hyprland's `.socket.sock` IPC (falling back to `hyprctl`) and updated on Hyprland's `configreloaded` socket (zero polling; square away from Hyprland). Never hardcode pixel radii in app CSS; use `var(--om-radius)` (panels/dialogs/cards/buttons/fields), `var(--om-radius-inner)` (`radius - 1px` inside borders), `var(--om-radius-small)` (<=4 px: rows/menus/badges/checks), `var(--om-radius-tiny)` (<=2 px: tracks/bars), or `999px`/`100%` for circles. Hand-drawn widgets read `Theme::radius()` and subscribe via `Theme::on_change`.
 - **Priority gotcha**: omui layers reset -> GTK built-in -> `omui.css` -> app CSS -> tokens above GTK user priority. Any dynamic `gtk::CssProvider` an app adds at runtime (zoom, custom font) MUST use `omui::APP_PRIORITY`; `STYLE_PROVIDER_PRIORITY_APPLICATION` gets wiped out by the reset. Because the reset is display-wide, omui and libadwaita cannot share a process.
 - **Narrow-scope classes**:
@@ -151,7 +152,7 @@ Leave `qa` off in release builds. `omui::application` wires it automatically; cu
 ## Development
 
 ```sh
-dev/check.sh          # fmt, clippy (-D warnings), unit tests, Broadway GTK tests, gallery QA scripts
+dev/check.sh          # deps budget, fmt, clippy (-D warnings), unit tests, Broadway GTK tests, gallery QA scripts
 dev/gtk-tests.sh      # Broadway GTK tests alone (ignored in plain `cargo test`)
 dev/preview.sh /tmp/dark.png [theme-dir [switch-theme-dir]]  # nested Hyprland screenshot (OMUI_GALLERY_PAGE / OMUI_GALLERY_OPEN / OMUI_PREVIEW_SIZE)
 dev/keys.sh           # nested Hyprland keyboard traversal check (requires wtype)

@@ -584,6 +584,17 @@ impl ExpanderRow {
         content.append(&this.revealer);
         this.widget.set_child(Some(&content));
         this.set_expanded(false);
+        this.widget.connect_state_flags_changed({
+            let (arrow, revealer) = (this.arrow.downgrade(), this.revealer.downgrade());
+            move |widget, _| {
+                if let (Some(arrow), Some(revealer)) = (arrow.upgrade(), revealer.upgrade()) {
+                    let icon = expander_icon(widget.upcast_ref(), revealer.reveals_child());
+                    if arrow.icon_name().as_deref() != Some(icon) {
+                        arrow.set_icon_name(Some(icon));
+                    }
+                }
+            }
+        });
         this.header.connect_activated({
             let (widget, arrow, revealer, header) = (
                 this.widget.downgrade(),
@@ -723,9 +734,19 @@ fn translated(anchor: &gtk::Widget, slot: &str, text: &str, set: impl Fn(&str) +
     crate::i18n::bind_slot(anchor, slot, &[], move || set(&crate::i18n::translate(&text)));
 }
 
+fn expander_icon(widget: &gtk::Widget, expanded: bool) -> &'static str {
+    if expanded {
+        icons::name::DOWN
+    } else if widget.direction() == gtk::TextDirection::Rtl {
+        icons::name::BACK
+    } else {
+        icons::name::FORWARD
+    }
+}
+
 fn expand(widget: &gtk::ListBoxRow, header: &gtk::ListBoxRow, arrow: &gtk::Image, revealer: &gtk::Revealer, on: bool) {
     revealer.set_reveal_child(on);
     crate::set_class(widget, "expanded", on);
-    arrow.set_icon_name(Some(if on { icons::name::DOWN } else { icons::name::FORWARD }));
+    arrow.set_icon_name(Some(expander_icon(widget.upcast_ref(), on)));
     header.update_state(&[gtk::accessible::State::Expanded(Some(on))]);
 }
