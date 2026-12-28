@@ -435,10 +435,16 @@ mod tests {
         assert_eq!((missing.radius(), slow.radius()), (0, 0));
         // Dropping Rounding while hyprctl is still running kills the subprocess instead of leaking it.
         let pid_file = dir.join("child.pid");
+        let pid_tmp = dir.join("child.pid.tmp");
         let tracked = dir.join("hyprctl-drop");
         std::fs::write(
             &tracked,
-            format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", pid_file.display()),
+            format!(
+                "#!/bin/sh\necho $$ > '{}' && mv '{}' '{}'\nexec sleep 30\n",
+                pid_tmp.display(),
+                pid_tmp.display(),
+                pid_file.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&tracked, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -449,8 +455,14 @@ mod tests {
             Duration::from_millis(40),
             |_| panic!("nothing changes"),
         );
-        assert!(testing::spin_until(5000, || pid_file.exists()));
-        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let mut pid = None;
+        assert!(testing::spin_until(5000, || {
+            pid = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok());
+            pid.is_some()
+        }));
+        let pid = pid.unwrap();
         drop(dropped);
         assert!(
             testing::spin_until(2000, || {
