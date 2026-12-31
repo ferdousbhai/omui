@@ -2,13 +2,19 @@ name: Test
 
 on:
   pull_request:
+    paths-ignore:
+      - '*.md'
+      - 'LICENSE'
   push:
     # A tag names a commit a branch has already had tested.
     branches: ['**']
+    paths-ignore:
+      - '*.md'
+      - 'LICENSE'
 
 concurrency:
   group: test-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -26,6 +32,7 @@ jobs:
         shell: bash
     env:
       # Nothing here reads debug information, and a seventh of the build was writing it.
+      CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
       RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
